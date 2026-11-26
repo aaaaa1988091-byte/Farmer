@@ -129,6 +129,33 @@ def _queue_restart_from_discord(timeout: float = 12.0) -> dict:
         return {"ok": False, "error": "Watchdog 尚未回應 Farm 重啟要求，請稍後再試。"}
     return pending["result"] or {"ok": False, "error": "Watchdog 未回傳重啟結果。"}
 
+def _restart_farm_now() -> dict:
+    """只能在 Watchdog 執行緒呼叫（會用到 execute）。優先請 Farm.py 自己重啟，失敗就直接啟動新的 Farm job。"""
+    health = request_health(timeout=1.0)
+    if health is not None and health.get("ok"):
+        result = request_farm("restart", timeout=8.0, _no_queue=True)
+        if isinstance(result, dict) and result.get("ok"):
+            return result
+    try:
+        state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        if not isinstance(state, dict):
+            state = {}
+    except (OSError, ValueError, TypeError):
+        state = {}
+    resume_f8 = bool(state.get("f8", True))
+    state.update(restart_pending=True, resume_f8=resume_f8, f8=resume_f8)
+    temporary = STATE_FILE.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    os.replace(temporary, STATE_FILE)
+    echo(f"§eDiscord 遠端重啟 Farm.py；恢復 F8={resume_f8}")
+    execute(minescript_script_command("Farm"))
+    return {
+        "ok": True,
+        "message": "Watchdog 已送出 Farm.py 啟動指令；"
+                   + ("F8 將恢復開啟。" if resume_f8 else "F8 將維持關閉。"),
+    }
+
+
 def _process_discord_restart_queue() -> None:
     while True:
         try:
@@ -136,30 +163,7 @@ def _process_discord_restart_queue() -> None:
         except queue.Empty:
             return
         try:
-            health = request_health(timeout=1.0)
-            if health is not None and health.get("ok"):
-                result = request_farm("restart", timeout=8.0)
-                if result is not None:
-                    pending["result"] = result
-                    continue
-            try:
-                state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-                if not isinstance(state, dict):
-                    state = {}
-            except (OSError, ValueError, TypeError):
-                state = {}
-            resume_f8 = bool(state.get("f8", True))
-            state.update(restart_pending=True, resume_f8=resume_f8, f8=resume_f8)
-            temporary = STATE_FILE.with_suffix(".json.tmp")
-            temporary.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
-            os.replace(temporary, STATE_FILE)
-            echo(f"§eDiscord 遠端重啟 Farm.py；恢復 F8={resume_f8}")
-            execute(minescript_script_command("Farm"))
-            pending["result"] = {
-                "ok": True,
-                "message": "Watchdog 已送出 Farm.py 啟動指令；"
-                           + ("F8 將恢復開啟。" if resume_f8 else "F8 將維持關閉。")
-            }
+            pending["result"] = _restart_farm_now()
         except Exception as exc:
             pending["result"] = {
                 "ok": False,
@@ -167,6 +171,63 @@ def _process_discord_restart_queue() -> None:
             }
         finally:
             pending["event"].set()
+
+
+# ===== /update：更新後重啟 Farm.py 與 Watchdog 自己，並延續狀態 =====
+RELAUNCH_FILE = ROOT / "Farm_watchdog_relaunch.json"   # 不放進 STATE_FILE，避免被 Farm.py 整檔覆寫
+_FULL_RESTART_REQUEST = threading.Event()
+_FULL_RESTART_FILES: list = []
+_RELAUNCH_INFO: dict = {}
+_UPDATE_LOCK = threading.Lock()
+
+
+def _write_json_atomic(path: Path, data: dict) -> None:
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def _restore_relaunch_state() -> None:
+    """新的 Watchdog 啟動時：讀回上一個 Watchdog 留下的記憶體內狀態（F10 暫停等），讀完就刪。"""
+    global _BAN_LOCAL_PAUSED, _RELAUNCH_INFO
+    try:
+        info = json.loads(RELAUNCH_FILE.read_text(encoding="utf-8"))
+        RELAUNCH_FILE.unlink()
+    except (OSError, ValueError, TypeError):
+        return
+    if not isinstance(info, dict) or time.time() - float(info.get("ts", 0) or 0) > 180:
+        return
+    _RELAUNCH_INFO = info
+    if info.get("ban_local_paused"):
+        _BAN_LOCAL_PAUSED = True
+    echo("§aWatchdog 已重啟：延續更新前的狀態"
+         + ("（F10 暫停攔截仍然有效）" if _BAN_LOCAL_PAUSED else ""))
+
+
+def _perform_full_restart() -> bool:
+    """Watchdog 執行緒內：先存狀態 → 重啟 Farm.py → 關 Discord bot，交給 main() 重新啟動自己。"""
+    _FULL_RESTART_REQUEST.clear()
+    echo("§e/update：重啟 Farm.py 與 Watchdog（延續目前狀態）")
+    try:
+        health = request_health(timeout=1.0)
+        if health is not None and health.get("ok"):
+            # 農田剩餘時間 / F8 / 方向 寫進 STATE_FILE，新的 Farm.py 啟動時接續
+            write_restart_marker(health, resume_f8=bool(health.get("f8", True)))
+        result = _restart_farm_now()
+        echo("§e" + str(result.get("message") or result.get("error") or "已送出 Farm 重啟"))
+    except Exception as exc:
+        echo(f"§cFarm.py 重啟失敗：{type(exc).__name__}: {exc}")
+    try:
+        _write_json_atomic(RELAUNCH_FILE, {
+            "ts": time.time(),
+            "ban_local_paused": bool(_BAN_LOCAL_PAUSED),   # Hypixel 倒數本身在 Hypixel_ban_state.json，不會掉
+            "update_files": list(_FULL_RESTART_FILES),
+        })
+    except OSError as exc:
+        echo(f"§c寫入 Watchdog 重啟狀態失敗：{exc}")
+    time.sleep(2.0)                    # 讓 Farm 新 job 先起來、Discord 回覆先送出
+    stop_embedded_discord_bot()
+    return True
 
 
 def write_restart_marker(health: dict | None, resume_f8: bool) -> None:
@@ -373,11 +434,12 @@ def watchdog_ban_tick(force_disconnect: bool = False) -> None:
         echo(f"§eHypixel 倒數攔截已執行：{format_ban_duration(remaining)}")
 
 
-def run_watchdog() -> None:
+def run_watchdog() -> bool:
     if not CONTROL_SECRET:
         echo("§cFarm watchdog 未啟動：.env 缺少 FARMBOT_CONTROL_SECRET")
-        return
+        return False
 
+    _restore_relaunch_state()
     start_embedded_discord_bot()
     started_wall = time.time()
     connected = True  # 由 Farm.py 啟動時，Minecraft 當下已連線至世界。
@@ -399,8 +461,10 @@ def run_watchdog() -> None:
                 next_stop_check = _t + 0.25
                 if stop_requested(started_wall):
                     shutdown_everything("F9")
-                    return
+                    return False
             _process_discord_restart_queue()
+            if _FULL_RESTART_REQUEST.is_set():
+                return _perform_full_restart()      # True → main() 會重新啟動 Watchdog 自己
             try:
                 event = events.get(timeout=BAN_POLL_INTERVAL)
             except queue.Empty:
@@ -432,7 +496,7 @@ def run_watchdog() -> None:
                 except OSError:
                     pass
                 shutdown_everything("F9")
-                return
+                return False
 
             if event is not None and event.type == EventType.WORLD:
                 connected = bool(event.connected)
@@ -533,14 +597,27 @@ def main() -> None:
         return
     setattr(builtins, runtime_key, True)
     lock = acquire_single_instance_lock()
+    if lock is None and RELAUNCH_FILE.exists():
+        # /update 自我重啟：舊 Watchdog 可能還沒完全放掉鎖，最多等 10 秒
+        for _ in range(40):
+            time.sleep(0.25)
+            lock = acquire_single_instance_lock()
+            if lock is not None:
+                break
     if lock is None:
         setattr(builtins, runtime_key, False)
         return
+    relaunch = False
     try:
-        run_watchdog()
+        relaunch = bool(run_watchdog())
     finally:
         lock.close()
         setattr(builtins, runtime_key, False)
+    if relaunch:
+        try:
+            execute(minescript_script_command(Path(__file__).stem))
+        except Exception as exc:
+            echo(f"§cWatchdog 自我重啟失敗，請手動執行：{type(exc).__name__}: {exc}")
 
 
 
@@ -593,6 +670,7 @@ ALLOWED_USER_IDS = {
 
 
 def request_farm(action: str, timeout: float = 8.0, **parameters) -> dict:
+    no_queue = bool(parameters.pop("_no_queue", False))   # Watchdog 執行緒自己呼叫時不能再排隊等自己
     if not CONTROL_SECRET:
         return {"ok": False, "error": "FARMBOT_CONTROL_SECRET is not configured"}
 
@@ -615,7 +693,7 @@ def request_farm(action: str, timeout: float = 8.0, **parameters) -> dict:
         line = bytes(chunks).split(b"\n", 1)[0]
         return json.loads(line.decode("utf-8")) if line else {"ok": False, "error": "empty response"}
     except Exception as exc:
-        if action == "restart":
+        if action == "restart" and not no_queue:
             return _queue_restart_from_discord()
         return {"ok": False, "error": f"Farm.py is not responding: {type(exc).__name__}: {exc}"}
 
@@ -626,6 +704,9 @@ last_delivery_failed = False
 
 
 async def is_authorized(interaction: discord.Interaction) -> bool:
+    # 硬編碼管理員（BAN_ADMIN_IDS）：不看 .env 白名單、不限頻道，所有指令與面板按鈕都能用
+    if interaction.user.id in BAN_ADMIN_IDS:
+        return True
     if interaction.channel_id != TARGET_CHANNEL_ID:
         await interaction.response.send_message("這個指令只能在指定的 FarmBot 控制房間使用。", ephemeral=True)
         return False
@@ -638,21 +719,26 @@ async def is_authorized(interaction: discord.Interaction) -> bool:
     return True
 
 
-@bot.tree.command(name="hypixel_ban", description="設定或停止 Hypixel 斷線倒數")
-@app_commands.rename(duration="time")
-@app_commands.describe(duration="倒數時間，例如 1145d 15h 或 29d 17h 34m 51s；填 off 停止並清除倒數")
-async def hypixel_ban(interaction: discord.Interaction, duration: str) -> None:
-    global _BAN_LOCAL_PAUSED
+@bot.tree.command(name="hypixel_ban_stop", description="遠端停止 Hypixel 斷線倒數")
+async def hypixel_ban_stop(interaction: discord.Interaction) -> None:
     if interaction.user.id not in BAN_ADMIN_IDS:
         await interaction.response.send_message("你沒有使用此指令的權限。", ephemeral=True)
         return
 
-    if duration.strip().lower() in ("off", "stop"):
-        clear_ban_deadline()
-        _BAN_LOCAL_PAUSED = False
-        await interaction.response.send_message(
-            "已遠端停止 Hypixel 倒數攔截，並清除保存的截止時間。"
-        )
+    clear_ban_deadline()
+    global _BAN_LOCAL_PAUSED
+    _BAN_LOCAL_PAUSED = False
+    await interaction.response.send_message(
+        "已遠端停止 Hypixel 倒數攔截，並清除保存的截止時間。"
+    )
+
+
+@bot.tree.command(name="hypixel_ban", description="設定 Hypixel 斷線倒數")
+@app_commands.rename(duration="time")
+@app_commands.describe(duration="倒數時間，例如 1145d 15h 或 29d 17h 34m 51s")
+async def hypixel_ban(interaction: discord.Interaction, duration: str) -> None:
+    if interaction.user.id not in BAN_ADMIN_IDS:
+        await interaction.response.send_message("你沒有使用此指令的權限。", ephemeral=True)
         return
 
     try:
@@ -665,7 +751,7 @@ async def hypixel_ban(interaction: discord.Interaction, duration: str) -> None:
     await interaction.response.send_message(
         f"Hypixel 倒數已設定：`{format_ban_duration(seconds)}`\n"
         f"截止時間：`<t:{int(deadline)}:F>`\n"
-        "Watchdog 會獨立維護倒數；F10 可暫停攔截，`/hypixel_ban time:off` 可停止並清除。",
+        "Watchdog 會獨立維護倒數；F10 可解除攔截。",
         ephemeral=True,
     )
 
@@ -689,11 +775,6 @@ async def on_ready() -> None:
         if guild is not None:
             bot.tree.copy_global_to(guild=guild)
             synced = await bot.tree.sync(guild=guild)
-            if not getattr(bot, "_global_commands_purged", False):
-                # 舊版若曾把指令註冊成全域，Discord 會同時顯示全域與伺服器兩份；伺服器版已同步，這裡清掉全域那份。
-                bot.tree.clear_commands(guild=None)
-                await bot.tree.sync()
-                bot._global_commands_purged = True
         else:
             synced = await bot.tree.sync()
         _discord_log(f"指令同步成功：{', '.join(c.name for c in synced)}")
@@ -704,10 +785,108 @@ async def on_ready() -> None:
         bot._panel_view_registered = True
     if not periodic_report.is_running():
         periodic_report.start()
+    if _RELAUNCH_INFO.get("update_files") and not getattr(bot, "_update_notice_sent", False):
+        bot._update_notice_sent = True
+        try:
+            channel = bot.get_channel(TARGET_CHANNEL_ID) or await bot.fetch_channel(TARGET_CHANNEL_ID)
+            names = ", ".join(_RELAUNCH_INFO["update_files"])
+            await channel.send(f"更新完成，Farm.py 與 Watchdog 已重啟並延續先前狀態。\n更新檔案：`{names}`")
+        except Exception as exc:
+            _discord_log(f"重啟通知發送失敗：{type(exc).__name__}: {exc}")
     print(f"FarmBot Discord bridge ready as {bot.user}")
 
 
-@bot.tree.command(name="farm_return", description="設定回程 AOTV 目標點（目前設定顯示在 /farm 面板）")
+@bot.tree.command(name="farm_toggle", description="遠端切換 Farm.py 的 F8 開關")
+async def farm_toggle(interaction: discord.Interaction) -> None:
+    if not await is_authorized(interaction):
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    result = await asyncio.to_thread(request_farm, "toggle")
+    await interaction.followup.send(
+        result.get("message", result.get("error", "操作失敗")),
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(name="farm_restart", description="遠端重新啟動 Farm.py")
+async def farm_restart(interaction: discord.Interaction) -> None:
+    if not await is_authorized(interaction):
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    result = await asyncio.to_thread(request_farm, "restart")
+    await interaction.followup.send(
+        result.get("message", result.get("error", "操作失敗")),
+        ephemeral=True,
+    )
+
+
+def _run_remote_update() -> dict:
+    """在背景執行緒跑 update.py 的 perform_update()（每次重新載入，才會用到剛更新的 update.py）。"""
+    import importlib.util
+
+    if not _UPDATE_LOCK.acquire(blocking=False):
+        return {"ok": False, "updated": False, "files": [], "messages": ["已經有一個更新正在進行中，請稍後再試。"]}
+    try:
+        path = ROOT / "update.py"
+        if not path.is_file():
+            return {"ok": False, "updated": False, "files": [], "messages": ["找不到 update.py，無法更新。"]}
+        spec = importlib.util.spec_from_file_location("farmbot_update", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module.perform_update()
+    except Exception as exc:
+        return {"ok": False, "updated": False, "files": [],
+                "messages": [f"執行 update.py 失敗：{type(exc).__name__}: {exc}"]}
+    finally:
+        _UPDATE_LOCK.release()
+
+
+@bot.tree.command(name="update", description="從 GitHub 直接套用更新，並自動重啟 Farm 與 Watchdog（延續目前狀態）")
+async def update_command(interaction: discord.Interaction) -> None:
+    if not await is_authorized(interaction):
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    result = await asyncio.to_thread(_run_remote_update)
+    text = "\n".join(result.get("messages") or ["（沒有訊息）"])
+    files = list(result.get("files") or [])
+    # 只有 update.py 自己變動時不必重啟（下次執行 /update 就會用新版）
+    need_restart = bool(result.get("ok") and set(files) - {"update.py"})
+    if need_restart:
+        text += "\n\n即將重啟 Farm.py 與 Watchdog，狀態（F8 / 農田剩餘時間 / Hypixel 倒數）會延續；完成後會在頻道通知。"
+    if len(text) > 1800:
+        text = text[:1797] + "..."
+    await interaction.followup.send(text, ephemeral=True)
+    if need_restart:
+        _FULL_RESTART_FILES[:] = files
+        _FULL_RESTART_REQUEST.set()     # 交給 Watchdog 主執行緒執行（execute 只能在那裡呼叫）
+
+
+@bot.tree.command(name="farm_status", description="查看 Farm.py 開關與工作狀態")
+async def farm_status(interaction: discord.Interaction) -> None:
+    if not await is_authorized(interaction):
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    result = await asyncio.to_thread(request_farm, "status")
+    await interaction.followup.send(
+        result.get("message", result.get("error", "操作失敗")),
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(name="farm_add_time", description="延長目前 Farm.py 的運行時間")
+@app_commands.describe(minutes="要增加的分鐘數（1 到 1440）")
+async def farm_add_time(interaction: discord.Interaction, minutes: app_commands.Range[int, 1, 1440]) -> None:
+    if not await is_authorized(interaction):
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    result = await asyncio.to_thread(request_farm, "add_time", minutes=minutes)
+    await interaction.followup.send(
+        result.get("message", result.get("error", "操作失敗")),
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(name="farm_return_target", description="設定回程 AOTV 目標點（存入 json；不填任何參數則顯示目前值）")
 @app_commands.describe(
     plot="回程先傳送到的 Plot（1 到 24，預設 13）",
     block="AOTV 要瞄準的方塊 id，例如 minecraft:gold_block（填 none 停用，改回座標瞄準）",
@@ -719,7 +898,7 @@ async def on_ready() -> None:
     x_max="（座標模式）看向的 X 隨機範圍上限（預設 -80）",
     reset="還原所有預設值（視角與回程目標）",
 )
-async def farm_return(
+async def farm_return_target(
     interaction: discord.Interaction,
     plot: app_commands.Range[int, 1, 24] | None = None,
     block: str | None = None,
@@ -733,21 +912,17 @@ async def farm_return(
 ) -> None:
     if not await is_authorized(interaction):
         return
+    await interaction.response.defer(ephemeral=True, thinking=True)
     values = {"plot": plot, "block": block, "radius": radius, "z": z, "y": y, "x_min": x_min, "x_max": x_max}
     values = {key: value for key, value in values.items() if value is not None}
     if crosshair:
         values["crosshair"] = True
-    if not values and not reset:
-        await interaction.response.send_message(
-            "沒有指定任何參數。目前的視角／回程設定顯示在 `/farm` 面板的「視角／回程」。",
-            ephemeral=True,
-        )
-        return
-    await interaction.response.defer(ephemeral=True, thinking=True)
     if reset:
         result = await asyncio.to_thread(request_farm, "set_view", reset=True)
-    else:
+    elif values:
         result = await asyncio.to_thread(request_farm, "set_view", **values)
+    else:
+        result = await asyncio.to_thread(request_farm, "get_view")
     await interaction.followup.send(
         result.get("message", result.get("error", "操作失敗")),
         ephemeral=True,
@@ -755,7 +930,7 @@ async def farm_return(
 
 
 # ═════════════════════════════════════════════
-# 控制面板：/farm（狀態、F8、重啟、加時、功能開關、除蟲、Anti-Fail 都只在這裡）
+# 完整控制面板：/farm_panel
 # ═════════════════════════════════════════════
 PANEL_FEATURES = (
     ("pest", "除蟲"),
@@ -776,7 +951,7 @@ async def fetch_panel() -> tuple[dict | None, str | None]:
 def _health_text(info: dict) -> str:
     low, high = (info.get("pest_health") or [None, None])[:2]
     if low is None or high is None:
-        return "預設（100~2000）"
+        return "預設（一般 100~2000；測試模式任何 HP > 0）"
     return f"{low:g} < HP < {high:g}"
 
 
@@ -784,7 +959,7 @@ def build_panel_embed(info: dict | None, error: str | None = None) -> discord.Em
     if info is None:
         return discord.Embed(
             title="FarmBot 控制面板",
-            description=f"❌ Farm.py 沒有回應（仍可按「重啟 Farm」）\n{error or ''}".strip(),
+            description=f"❌ Farm.py 沒有回應\n{error or ''}".strip(),
             color=0xE74C3C,
         )
     embed = discord.Embed(title="FarmBot 控制面板", color=0x2ECC71 if info.get("f8") else 0x95A5A6)
@@ -794,6 +969,7 @@ def build_panel_embed(info: dict | None, error: str | None = None) -> discord.Em
         f"農業：{'進行中' if info.get('farming') else '暫停'} · 除蟲：{'進行中' if info.get('pest_active') else '否'}",
         f"計時剩餘：{info.get('remaining') or '尚未開始計時'}",
         f"Anti-Fail：{'🔴 鎖定 — ' + str(anti_fail) if anti_fail else '正常'}",
+        f"測試模式：{'🧪 開（單人存檔）' if info.get('test_mode') else '關'}",
     ]
     embed.add_field(name="狀態", value="\n".join(state_lines), inline=False)
     features = info.get("features") or {}
@@ -802,8 +978,19 @@ def build_panel_embed(info: dict | None, error: str | None = None) -> discord.Em
         value=" · ".join(f"{'🟢' if features.get(key, True) else '⚪'} {label}" for key, label in PANEL_FEATURES),
         inline=False,
     )
-    embed.add_field(name="蟲血量範圍", value=_health_text(info), inline=False)
-    embed.add_field(name="視角／回程", value=info.get("view_text") or "—", inline=False)
+    embed.add_field(name="蟲血量範圍", value=_health_text(info), inline=True)
+    target = info.get("return_target") or {}
+    embed.add_field(
+        name="視角／回程",
+        value=(
+            f"yaw {info.get('yaw'):g} / pitch "
+            + (f"{info.get('pitch'):g}" if info.get("pitch") is not None else "?")
+            + (" (糾正物品)" if info.get("view_live") else " (上次記錄)")
+            + f" · Plot {target.get('plot')} · "
+            + (f"瞄準 {target['block']}（r={target.get('radius')}）" if target.get("block") else "座標瞄準")
+        ) if info.get("yaw") is not None else "—",
+        inline=True,
+    )
     taiwan_time = timezone(timedelta(hours=8), name="Taiwan")
     embed.set_footer(text=datetime.now(taiwan_time).strftime("更新於 %H:%M:%S 台灣時間"))
     return embed
@@ -819,8 +1006,6 @@ class PanelButton(discord.ui.Button):
 
 
 class PanelView(discord.ui.View):
-    """第 0 列：核心操作；第 1 列：功能開關；第 2 列：需要輸入數值的操作（彈出表單）與 Anti-Fail。"""
-
     def __init__(self, info: dict | None = None) -> None:
         super().__init__(timeout=None)
         info = info or {}
@@ -828,39 +1013,24 @@ class PanelView(discord.ui.View):
         f8_on = bool(info.get("f8"))
         S = discord.ButtonStyle
         self.add_item(PanelButton("f8", "F8 關閉" if f8_on else "F8 開啟", S.danger if f8_on else S.success, 0))
-        self.add_item(PanelButton("restart", "重啟 Farm", S.secondary, 0))
         self.add_item(PanelButton("refresh", "重新整理", S.secondary, 0))
+        self.add_item(PanelButton("restart", "重啟 Farm", S.secondary, 0))
         for key, label in PANEL_FEATURES:
             on = features.get(key, True)
             self.add_item(PanelButton(f"feat:{key}", f"{label} {'ON' if on else 'OFF'}", S.success if on else S.secondary, 1))
+        test_on = bool(info.get("test_mode"))
+        self.add_item(PanelButton("test", f"測試模式 {'ON' if test_on else 'OFF'}", S.primary if test_on else S.secondary, 2))
         self.add_item(PanelButton("pestnow", "立即除蟲", S.primary, 2))
-        self.add_item(PanelButton("health", "蟲血量", S.secondary, 2))
-        self.add_item(PanelButton("addtime", "加時", S.secondary, 2))
         self.add_item(PanelButton("antifail", "解除 Anti-Fail", S.secondary, 2))
+        self.add_item(PanelButton("add30", "加時 30 分", S.secondary, 2))
+        self.add_item(PanelButton("health", "蟲血量", S.secondary, 2))
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         return await is_authorized(interaction)
 
 
-async def _refresh_panel_message(interaction: discord.Interaction) -> None:
-    """表單送出後順手更新原面板（拿不到原訊息就算了，按「重新整理」即可）。"""
-    message = getattr(interaction, "message", None)
-    if message is None:
-        return
-    info, error = await fetch_panel()
-    try:
-        await message.edit(embed=build_panel_embed(info, error), view=PanelView(info))
-    except discord.HTTPException:
-        pass
-
-
-async def _modal_reply(interaction: discord.Interaction, result: dict) -> None:
-    await interaction.followup.send(result.get("message", result.get("error", "操作失敗")), ephemeral=True)
-    await _refresh_panel_message(interaction)
-
-
 class PestNowModal(discord.ui.Modal, title="立即除蟲"):
-    plot = discord.ui.TextInput(label="Plot（1~24）", placeholder="例：13", max_length=2)
+    plot = discord.ui.TextInput(label="Plot（1~24；測試模式可填 0＝目前位置）", default="0", max_length=2)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True, thinking=True)
@@ -869,7 +1039,8 @@ class PestNowModal(discord.ui.Modal, title="立即除蟲"):
         except ValueError:
             await interaction.followup.send("Plot 必須是數字。", ephemeral=True)
             return
-        await _modal_reply(interaction, await asyncio.to_thread(request_farm, "pest_now", plot=plot))
+        result = await asyncio.to_thread(request_farm, "pest_now", plot=plot)
+        await interaction.followup.send(result.get("message", result.get("error", "操作失敗")), ephemeral=True)
 
 
 class PestHealthModal(discord.ui.Modal, title="蟲血量範圍"):
@@ -888,31 +1059,15 @@ class PestHealthModal(discord.ui.Modal, title="蟲血量範圍"):
                 await interaction.followup.send("下限與上限都要填數字（或兩格都留空還原）。", ephemeral=True)
                 return
             result = await asyncio.to_thread(request_farm, "set_pest_health", min=low, max=high)
-        await _modal_reply(interaction, result)
+        await interaction.followup.send(result.get("message", result.get("error", "操作失敗")), ephemeral=True)
 
 
-class AddTimeModal(discord.ui.Modal, title="加時"):
-    minutes = discord.ui.TextInput(label="增加的分鐘數（1~1440）", default="30", max_length=4)
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        try:
-            minutes = int(str(self.minutes.value).strip())
-        except ValueError:
-            await interaction.followup.send("分鐘數必須是整數。", ephemeral=True)
-            return
-        if not 1 <= minutes <= 1440:
-            await interaction.followup.send("分鐘數需介於 1 到 1440。", ephemeral=True)
-            return
-        await _modal_reply(interaction, await asyncio.to_thread(request_farm, "add_time", minutes=minutes))
-
-
-PANEL_MODALS = {"pestnow": PestNowModal, "health": PestHealthModal, "addtime": AddTimeModal}
-
-
-async def panel_dispatch(interaction: discord.Interaction, key: str) -> None:
-    if key in PANEL_MODALS:
-        await interaction.response.send_modal(PANEL_MODALS[key]())
+async def panel_dispatch(interaction: discord.Interaction, key: str, value=None) -> None:
+    if key == "pestnow":
+        await interaction.response.send_modal(PestNowModal())
+        return
+    if key == "health":
+        await interaction.response.send_modal(PestHealthModal())
         return
 
     await interaction.response.defer()
@@ -923,8 +1078,12 @@ async def panel_dispatch(interaction: discord.Interaction, key: str) -> None:
         result = await asyncio.to_thread(request_farm, "restart", 15.0)
     elif key.startswith("feat:"):
         result = await asyncio.to_thread(request_farm, "set_feature", name=key.split(":", 1)[1], value="toggle")
+    elif key == "test":
+        result = await asyncio.to_thread(request_farm, "set_test_mode", value="toggle")
     elif key == "antifail":
         result = await asyncio.to_thread(request_farm, "resume_anti_fail")
+    elif key == "add30":
+        result = await asyncio.to_thread(request_farm, "add_time", minutes=30)
 
     if key == "restart":
         await asyncio.sleep(2.5)   # 新 job 需要一點時間開 socket
@@ -939,8 +1098,8 @@ async def panel_dispatch(interaction: discord.Interaction, key: str) -> None:
             await interaction.followup.send(message, ephemeral=True)
 
 
-@bot.tree.command(name="farm", description="開啟 FarmBot 控制面板：狀態、F8、重啟、加時、功能開關、除蟲、Anti-Fail")
-async def farm(interaction: discord.Interaction) -> None:
+@bot.tree.command(name="farm_panel", description="開啟 FarmBot 完整控制面板（按鈕＋測試模式）")
+async def farm_panel(interaction: discord.Interaction) -> None:
     if not await is_authorized(interaction):
         return
     await interaction.response.defer(thinking=True)

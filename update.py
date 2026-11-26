@@ -25,6 +25,7 @@ import difflib
 import hashlib
 import json
 import os
+import re
 import shutil
 import socket
 import sys
@@ -50,8 +51,17 @@ KEEP_BACKUPS = 10
 MAX_FILE_BYTES = 2_000_000
 
 
+MESSAGES: list[str] = []          # perform_update() 會收集這次的訊息（給 Discord /update 回覆用）
+FROM_BOT = False                  # True 時：不印「請手動重啟」的提示（Watchdog 會自動重啟）
+LAST_TOUCHED: list[str] = []      # 最近一次實際更新到的檔案
+
+
 def say(message: str) -> None:
-    _echo(message)
+    MESSAGES.append(message)
+    try:
+        _echo(message)
+    except Exception:
+        pass
     try:
         with LOG_FILE.open("a", encoding="utf-8") as stream:
             stream.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {message}\n")
@@ -244,9 +254,12 @@ def run_update(check_only: bool, restart: bool) -> int:
         shutil.rmtree(TMP_DIR, ignore_errors=True)
 
     touched = set(todo)
+    LAST_TOUCHED[:] = sorted(touched)
     say(f"§a更新完成：{len(todo)} 個檔案（舊版備份在 backup/，完整差異：{DIFF_FILE.name}）")
     if "update.py" in touched:
         say("update.py 本身也已更新，下次執行就會使用新版")
+    if FROM_BOT:
+        return 0
     if restart:
         request_farm_restart()
     else:
@@ -346,6 +359,32 @@ def request_farm_restart() -> None:
         say(result.get("message") or result.get("error") or "已送出重啟要求")
     except (OSError, ValueError) as exc:
         say(f"§e Farm.py 沒有回應，無法自動重啟（可能沒在執行）：{exc}")
+
+
+def perform_update() -> dict:
+    """給 Farm_watchdog 的 /update 使用：直接套用更新，回傳結構化結果。
+
+    回傳 {"ok": bool, "updated": bool, "files": [...], "messages": [...]}
+    updated 為 True 代表有檔案被替換（呼叫端應重啟 Farm.py 與 Watchdog）。
+    """
+    global FROM_BOT
+    MESSAGES.clear()
+    LAST_TOUCHED.clear()
+    FROM_BOT = True
+    ok = True
+    try:
+        code = run_update(check_only=False, restart=False)
+        ok = code == 0
+    except UpdateError as exc:
+        say(f"§c更新中止：{exc}")
+        ok = False
+    except Exception as exc:
+        say(f"§c更新發生未預期錯誤：{type(exc).__name__}: {exc}")
+        ok = False
+    finally:
+        FROM_BOT = False
+    clean = [re.sub(r"§.", "", m) for m in MESSAGES]
+    return {"ok": ok, "updated": ok and bool(LAST_TOUCHED), "files": list(LAST_TOUCHED), "messages": clean}
 
 
 def main() -> int:
