@@ -1,10 +1,13 @@
 """FarmBot 自動更新：從 GitHub 比對差異，只更新有變動的腳本。
 
-在 Minescript 裡執行：
-    \\update             比對並更新（有任何錯誤就整批不動）
-    \\update check       只看有哪些差異，不改任何檔案
-    \\update restart     更新後請 Farm.py 重啟（Farm_watchdog / Discord bot 變動需自行 F9 後重開）
-    \\update rollback    還原最近一次更新前的備份
+在 Minescript 裡執行（<路徑> 依 update.py 實際放的位置而定：
+放在 Minescript 根目錄就是 \\update；放在子資料夾就是 \\子資料夾/update，
+執行時程式會印出實際可用的完整指令）：
+    <路徑>             比對並更新（有任何錯誤就整批不動）
+    <路徑> check       只看有哪些差異，不改任何檔案
+    <路徑> restart     更新後請 Farm.py 重啟（Farm_watchdog / Discord bot 變動需自行 F9 後重開）
+    <路徑> rollback    還原最近一次更新前的備份
+Discord 的 /update 指令則會直接更新並自動重啟 Farm.py 與 Watchdog。
 
 .env 設定（每個帳號自己的資料夾各設一份，更新不會動 .env）：
     FARMBOT_REPO=你的帳號/倉庫名          必填，例如 alice/FarmBot
@@ -54,6 +57,20 @@ MAX_FILE_BYTES = 2_000_000
 MESSAGES: list[str] = []          # perform_update() 會收集這次的訊息（給 Discord /update 回覆用）
 FROM_BOT = False                  # True 時：不印「請手動重啟」的提示（Watchdog 會自動重啟）
 LAST_TOUCHED: list[str] = []      # 最近一次實際更新到的檔案
+
+
+def self_command() -> str:
+    """依本檔實際位置組出 Minescript 指令（如 \\update 或 \\FarmBot/update），不寫死資料夾。"""
+    folder = ROOT.name
+    try:
+        import system.lib.minescript as _ms_lib
+
+        base = Path(_ms_lib.__file__).resolve().parents[2]
+        rel = ROOT.relative_to(base).as_posix()
+        folder = "" if rel == "." else rel
+    except Exception:
+        pass
+    return "\\" + (folder + "/" if folder else "") + Path(__file__).stem
 
 
 def say(message: str) -> None:
@@ -265,7 +282,7 @@ def run_update(check_only: bool, restart: bool) -> int:
     else:
         needs = sorted(touched - {"update.py"})
         if needs:
-            say("§e新程式碼要重新啟動才會生效：F9 停止後重新執行 Farm，或用 \\update restart")
+            say(f"§e新程式碼要重新啟動才會生效：F9 停止後重新執行 Farm，或用 {self_command()} restart")
         if "Farm_watchdog.py" in touched:
             say("§eFarm_watchdog.py 有變動（含 Discord bot）：請 F9 後重新執行 Farm 才會載入新版")
     return 0
