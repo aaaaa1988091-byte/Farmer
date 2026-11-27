@@ -675,6 +675,27 @@ ALLOWED_USER_IDS = {
 }
 
 
+def _control_diagnostic() -> str:
+    """連不上 Farm.py 時，附上 Farm.py 寫下的控制服務狀態，方便不在電腦旁也能判斷原因。"""
+    try:
+        path = ROOT / "Farm_control_status.json"
+        if not path.is_file():
+            return "｜診斷：找不到 Farm_control_status.json（Farm.py 可能還不是新版、沒走到啟動控制服務，或檔案寫到別的資料夾）"
+        info = json.loads(path.read_text(encoding="utf-8"))
+        age = max(0, int(time.time() - float(info.get("time", 0))))
+        parts = [f"狀態={info.get('state')}", f"{age} 秒前更新", f"port={info.get('port')}",
+                 f".env={'有' if info.get('env_exists') else '無'}",
+                 f"secret={'有' if info.get('secret_present') else '無'}"]
+        if info.get("error"):
+            parts.append(f"錯誤={info['error']}")
+        parts.append(f"Farm目錄={info.get('dir')}")
+        if info.get("cwd") and info.get("cwd") != info.get("dir"):
+            parts.append(f"cwd={info.get('cwd')}")
+        return "｜診斷：" + "，".join(parts)
+    except Exception as exc:
+        return f"｜診斷讀取失敗：{type(exc).__name__}"
+
+
 def request_farm(action: str, timeout: float = 8.0, **parameters) -> dict:
     no_queue = bool(parameters.pop("_no_queue", False))   # Watchdog 執行緒自己呼叫時不能再排隊等自己
     if not CONTROL_SECRET:
@@ -701,7 +722,7 @@ def request_farm(action: str, timeout: float = 8.0, **parameters) -> dict:
     except Exception as exc:
         if action == "restart" and not no_queue:
             return _queue_restart_from_discord()
-        return {"ok": False, "error": f"Farm.py is not responding: {type(exc).__name__}: {exc}"}
+        return {"ok": False, "error": f"Farm.py is not responding: {type(exc).__name__}: {exc}{_control_diagnostic()}"}
 
 
 intents = discord.Intents.none()
@@ -1205,6 +1226,14 @@ async def farm_panel(interaction: discord.Interaction) -> None:
 
 @tasks.loop(seconds=60)
 async def periodic_report() -> None:
+    # 任何未預期的例外都不能讓排程停掉（discord.py 的 tasks.loop 遇到未處理例外就會永久停止）
+    try:
+        await _periodic_report_once()
+    except Exception as exc:
+        print(f"Periodic report crashed (loop kept alive): {type(exc).__name__}: {exc}")
+
+
+async def _periodic_report_once() -> None:
     global last_delivery_failed
     channel = bot.get_channel(TARGET_CHANNEL_ID)
     if channel is None:
