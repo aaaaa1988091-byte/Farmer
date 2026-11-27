@@ -205,9 +205,22 @@ def _restore_relaunch_state() -> None:
 
 
 def _perform_full_restart() -> bool:
-    """Watchdog 執行緒內：先存狀態 → 重啟 Farm.py → 關 Discord bot，交給 main() 重新啟動自己。"""
+    """Watchdog 執行緒內：先存狀態 → 重啟 Farm.py → 關 Discord bot，交給 main() 重新啟動自己。
+
+    注意：新的 Farm.py 啟動時自己也會拉起一個 Watchdog（_start_survival_watchdog），
+    所以 RELAUNCH_FILE 要在重啟 Farm 之前寫好，讓那個新 Watchdog 知道要等舊的放鎖；
+    兩邊同時啟動時由單一實例鎖保證只有一個存活。
+    """
     _FULL_RESTART_REQUEST.clear()
     echo("§e/update：重啟 Farm.py 與 Watchdog（延續目前狀態）")
+    try:
+        _write_json_atomic(RELAUNCH_FILE, {
+            "ts": time.time(),
+            "ban_local_paused": bool(_BAN_LOCAL_PAUSED),   # Hypixel 倒數本身在 Hypixel_ban_state.json，不會掉
+            "update_files": list(_FULL_RESTART_FILES),
+        })
+    except OSError as exc:
+        echo(f"§c寫入 Watchdog 重啟狀態失敗：{exc}")
     try:
         health = request_health(timeout=1.0)
         if health is not None and health.get("ok"):
@@ -217,14 +230,6 @@ def _perform_full_restart() -> bool:
         echo("§e" + str(result.get("message") or result.get("error") or "已送出 Farm 重啟"))
     except Exception as exc:
         echo(f"§cFarm.py 重啟失敗：{type(exc).__name__}: {exc}")
-    try:
-        _write_json_atomic(RELAUNCH_FILE, {
-            "ts": time.time(),
-            "ban_local_paused": bool(_BAN_LOCAL_PAUSED),   # Hypixel 倒數本身在 Hypixel_ban_state.json，不會掉
-            "update_files": list(_FULL_RESTART_FILES),
-        })
-    except OSError as exc:
-        echo(f"§c寫入 Watchdog 重啟狀態失敗：{exc}")
     time.sleep(2.0)                    # 讓 Farm 新 job 先起來、Discord 回覆先送出
     stop_embedded_discord_bot()
     return True
@@ -441,6 +446,7 @@ def run_watchdog() -> bool:
 
     _restore_relaunch_state()
     start_embedded_discord_bot()
+    _start_remote_bridge()
     started_wall = time.time()
     connected = True  # 由 Farm.py 啟動時，Minecraft 當下已連線至世界。
     next_check_at = time.monotonic() + RECONNECT_GRACE_SECONDS
@@ -841,6 +847,96 @@ def _run_remote_update() -> dict:
         _UPDATE_LOCK.release()
 
 
+# ===== 遠端橋接（Firebase）：網頁/手機控制這台電腦；缺 .env 設定就完全不啟動 =====
+_REMOTE = None
+
+
+def _remote_status(_args: dict) -> dict:
+    result = request_farm("status", timeout=8.0)
+    return {"ok": bool(result.get("ok")), "message": result.get("message") or result.get("error") or ""}
+
+
+def _remote_toggle(_args: dict) -> dict:
+    result = request_farm("toggle", timeout=10.0)
+    return {"ok": bool(result.get("ok")), "message": result.get("message") or result.get("error") or ""}
+
+
+def _remote_add_time(args: dict) -> dict:
+    try:
+        minutes = int(args.get("minutes", 0))
+    except (TypeError, ValueError):
+        minutes = 0
+    if not 1 <= minutes <= 1440:
+        return {"ok": False, "message": "加時分鐘數需介於 1 到 1440"}
+    result = request_farm("add_time", timeout=8.0, minutes=minutes)
+    return {"ok": bool(result.get("ok")), "message": result.get("message") or result.get("error") or ""}
+
+
+def _remote_restart(_args: dict) -> dict:
+    result = _queue_restart_from_discord()      # 交給 Watchdog 主執行緒處理（跨執行緒安全）
+    return {"ok": bool(result.get("ok")), "message": result.get("message") or result.get("error") or ""}
+
+
+def _remote_update(_args: dict) -> dict:
+    result = _run_remote_update()
+    files = list(result.get("files") or [])
+    need_restart = bool(result.get("ok") and set(files) - {"update.py"})
+    text = "；".join(result.get("messages") or [])
+    if need_restart:
+        text += "；即將重啟 Farm 與 Watchdog（狀態會延續）"
+        _FULL_RESTART_FILES[:] = files
+        # 晚幾秒再觸發，讓這則結果先送回網頁
+        threading.Timer(3.0, _FULL_RESTART_REQUEST.set).start()
+    return {"ok": bool(result.get("ok")), "message": text[:900]}
+
+
+def _remote_screenshot(_args: dict) -> dict:
+    result = request_farm("screenshot", timeout=15.0)
+    if not result.get("ok"):
+        return {"ok": False, "message": result.get("error") or result.get("message") or "截圖失敗"}
+    return {"ok": True, "screenshot": result.get("screenshot"), "scoreboard": result.get("scoreboard")}
+
+
+def _remote_health() -> dict:
+    health = request_health(timeout=1.0) or {}
+    info = {k: v for k, v in health.items() if "secret" not in str(k).lower()}
+    info["farm_alive"] = bool(health.get("ok"))
+    info["ban_deadline_at"] = _BAN_DEADLINE_AT
+    info["ban_paused"] = bool(_BAN_LOCAL_PAUSED)
+    return info
+
+
+def _start_remote_bridge() -> None:
+    global _REMOTE
+    try:
+        module_path = ROOT / "Farm_remote.py"
+        if not module_path.is_file():
+            return
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("farmbot_remote", module_path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        handlers = {
+            "status": _remote_status, "toggle": _remote_toggle, "add_time": _remote_add_time,
+            "restart": _remote_restart, "update": _remote_update, "screenshot": _remote_screenshot,
+        }
+        remote = module.FirebaseRemote(read_env(), handlers, log=echo, health_fn=_remote_health)
+        if remote.start():
+            _REMOTE = remote
+    except Exception as exc:
+        echo(f"§e遠端橋接未啟動：{type(exc).__name__}: {exc}")
+
+
+def _stop_remote_bridge() -> None:
+    global _REMOTE
+    remote, _REMOTE = _REMOTE, None
+    if remote is not None:
+        try:
+            remote.stop()
+        except Exception:
+            pass
+
+
 @bot.tree.command(name="update", description="從 GitHub 直接套用更新，並自動重啟 Farm 與 Watchdog（延續目前狀態）")
 async def update_command(interaction: discord.Interaction) -> None:
     if not await is_authorized(interaction):
@@ -1221,7 +1317,8 @@ def start_embedded_discord_bot() -> None:
 
 
 def stop_embedded_discord_bot() -> None:
-    """Gracefully close the Discord bot (used by F9 only)."""
+    """Gracefully close the Discord bot (used by F9 and /update restarts)."""
+    _stop_remote_bridge()
     loop = _DISCORD_LOOP
     if loop is not None and loop.is_running():
         async def _close() -> None:
