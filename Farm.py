@@ -2002,9 +2002,18 @@ if server is not None:
                     pending["result"] = {"ok": bool(resumed), "message": "已解除 Anti-Fail" if resumed else "位置／視角檢查未通過，仍保持暫停"}
             elif action == "screenshot":
                 filename = f"farmbot_{time.time_ns()}.png"
-                screenshot(filename)
                 game_root = os.path.dirname(os.path.dirname(_farm_log_directory))
-                image_path = os.path.join(game_root, "screenshots", filename)
+                shots_dir = os.path.join(game_root, "screenshots")
+                image_path = os.path.join(shots_dir, filename)
+                # 優先用 hud_shot（在 tick 事件裡呼叫遊戲自己的 Screenshot，畫面含 HUD）；失敗才退回無 HUD 的 screenshot()
+                hud_ok = False
+                try:
+                    import hud_shot
+                    hud_ok = bool(hud_shot.take_hud_screenshot(image_path, timeout=3.0, ss_dir=shots_dir))
+                except Exception as exc:
+                    echo(f"HUD 截圖失敗，改用一般截圖：{type(exc).__name__}: {exc}")
+                if not hud_ok:
+                    screenshot(filename)
                 try:
                     scoreboard = get_scoreboard_lines(timeout=2.0)
                 except Exception as exc:

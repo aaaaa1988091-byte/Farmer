@@ -233,6 +233,11 @@ class FirebaseRemote:
             raw, mime = buffer.getvalue(), "image/jpeg"
         except Exception:
             pass
+        try:                                  # 上傳前先讀進記憶體了，暫存檔用完就刪（只刪我們自己產生的）
+            if file.name.startswith("farmbot_"):
+                file.unlink()
+        except OSError:
+            pass
         return self._upload_shot(raw, mime, {"scoreboard": info.get("scoreboard")})
 
 
