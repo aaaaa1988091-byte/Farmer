@@ -1478,9 +1478,48 @@ def _restart_farm_job(reason, force_f8=None, schedule_next=False):
         return True
 
 
+_control_state = ""
+
+
+def _write_control_status(state, error=""):
+    """把控制 socket 的狀態寫成 Farm_control_status.json，Watchdog 連不上時會把它附在 Discord 訊息裡。"""
+    global _control_state
+    _control_state = state
+    try:
+        env_path = os.path.join(_farm_log_directory, ".env")
+        data = {
+            "state": state,
+            "error": str(error)[:150],
+            "port": _FARMBOT_CONTROL_PORT,
+            "env_exists": os.path.exists(env_path),
+            "secret_present": bool(_FARMBOT_CONTROL_SECRET),
+            "dir": _farm_log_directory,
+            "cwd": os.getcwd(),
+            "pid": os.getpid(),
+            "time": time.time(),
+        }
+        with open(os.path.join(_farm_log_directory, "Farm_control_status.json"), "w", encoding="utf-8") as status_file:
+            json.dump(data, status_file, ensure_ascii=False)
+    except Exception:
+        pass
+
+
 def _discord_control_server():
+    try:
+        _discord_control_server_impl()
+    except Exception as exc:
+        _write_control_status("crashed", f"{type(exc).__name__}: {exc}")
+        echo(f"§cDiscord 遠端控制執行緒崩潰：{type(exc).__name__}: {exc}")
+        return
+    if _control_state == "listening":
+        _write_control_status("stopped", "控制服務已結束")
+
+
+def _discord_control_server_impl():
     if not _FARMBOT_CONTROL_SECRET:
-        echo("§eDiscord 遠端控制未啟動：.env 缺少 FARMBOT_CONTROL_SECRET")
+        _env_path = os.path.join(_farm_log_directory, ".env")
+        echo(f"§eDiscord 遠端控制未啟動：.env 缺少 FARMBOT_CONTROL_SECRET（Farm.py 找 .env 的位置：{_env_path}，檔案存在：{os.path.exists(_env_path)}）")
+        _write_control_status("no_secret", "缺少 FARMBOT_CONTROL_SECRET")
         return
 
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -1491,10 +1530,13 @@ def _discord_control_server():
             server.bind(("127.0.0.1", _FARMBOT_CONTROL_PORT))
             server.listen(4)
             server.settimeout(0.5)
+            echo(f"Discord 遠端控制已啟動：127.0.0.1:{_FARMBOT_CONTROL_PORT}")
+            _write_control_status("listening")
             break
         except OSError as exc:
             if time.monotonic() >= bind_deadline:
                 echo(f"§cDiscord 遠端控制 socket 啟動失敗：{exc}")
+                _write_control_status("bind_failed", f"{type(exc).__name__}: {exc}")
                 server.close()
                 return
             _stop_event.wait(0.5)
@@ -1507,7 +1549,9 @@ def _discord_control_server():
             conn, _ = server.accept()
         except socket.timeout:
             continue
-        except OSError:
+        except OSError as exc:
+            echo(f"§cDiscord 遠端控制 socket 已中止：{type(exc).__name__}: {exc}")
+            _write_control_status("aborted", f"{type(exc).__name__}: {exc}")
             break
 
         with conn:
