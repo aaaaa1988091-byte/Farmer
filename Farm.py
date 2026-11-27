@@ -672,6 +672,12 @@ BAZAAR_SELL_THRESHOLDS = {"Enchanted Book": 3}
 PEST_COOLDOWN_CORRECTION = 165
 PEST_COOLDOWN_TAB_REFRESH_WAIT = 4.2  # TAB 冷卻欄位約每 3–4 秒更新，切套裝後等新快照
 PEST_COOLDOWN_POLL_SECONDS = 4.0
+
+# ── 轉向偵測（移動途中就偵測，不必等整個移動週期結束）──
+TURN_EARLY_CHECK = True                    # False = 還原成舊行為（只在週期結束才判斷）
+TURN_CHECK_MIN_DELAY = 0.35                # 剛開始移動/轉向後先等這麼久再偵測，避免讀到舊資料
+TURN_CHECK_INTERVAL_RANGE = (0.12, 0.2)    # 移動途中每隔多久偵測一次前進側方塊
+TURN_CHECK_TIMEOUT = 0.3                   # 途中偵測的讀取逾時（週期結束的最終判斷仍用 1.0）
 FARM_DURATION_HOURS = 2.0  # 開始農田後運行幾小時；到時執行 /l 並結束本腳本
 AUTO_RESTART_MIN_SECONDS = 3 * 60
 AUTO_RESTART_MAX_SECONDS = 5 * 60
@@ -2396,8 +2402,11 @@ def farming_move():
 
             # The monitor only performs its scheduled release-and-press refresh;
             # it does not resend attack continuously.
-            move_deadline = time.monotonic() + random.uniform(1.8, 2.2)
-            next_hoe_check = time.monotonic() + random.uniform(0.55, 0.8)
+            move_started = time.monotonic()
+            move_deadline = move_started + random.uniform(1.8, 2.2)
+            next_hoe_check = move_started + random.uniform(0.55, 0.8)
+            next_side_check = move_started + TURN_CHECK_MIN_DELAY
+            early_sides = None
             hoe_lost = False
             while not _stop_event.is_set() and time.monotonic() < move_deadline:
                 if not 開關 or not 農業中 or 害蟲處理中 or anti_fail_hold.is_set():
@@ -2419,9 +2428,25 @@ def farming_move():
                         break
                     next_hoe_check = now + random.uniform(0.55, 0.8)
 
+                # 前進側被擋、另一側可走 → 立刻結束這個移動週期去轉向，不再頂牆走完整段
+                if TURN_EARLY_CHECK and now >= next_side_check:
+                    next_side_check = now + random.uniform(*TURN_CHECK_INTERVAL_RANGE)
+                    try:
+                        probe = check_sides(timeout=TURN_CHECK_TIMEOUT) or {}
+                    except Exception:
+                        probe = {}
+                    moving_open = probe.get("right" if 方向 else "left")
+                    other_open = probe.get("left" if 方向 else "right")
+                    if moving_open is False and other_open is True:
+                        early_sides = probe
+                        break
+
                 remaining = move_deadline - time.monotonic()
                 if remaining > 0:
-                    _stop_event.wait(min(random.uniform(0.25, 0.4), remaining))
+                    if TURN_EARLY_CHECK:
+                        _stop_event.wait(min(random.uniform(0.06, 0.1), remaining))
+                    else:
+                        _stop_event.wait(min(random.uniform(0.25, 0.4), remaining))
 
             if hoe_lost:
                 continue
@@ -2436,7 +2461,7 @@ def farming_move():
                     停止移動("卡住判斷時狀態中止")
                     continue
 
-                sides = check_sides(timeout=1.0)
+                sides = early_sides if early_sides is not None else check_sides(timeout=1.0)
                 left_open = sides.get("left")
                 right_open = sides.get("right")
 
