@@ -812,6 +812,8 @@ async def on_ready() -> None:
         bot._panel_view_registered = True
     if not periodic_report.is_running():
         periodic_report.start()
+    if not _report_guard.is_running():
+        _report_guard.start()
     if _RELAUNCH_INFO.get("update_files") and not getattr(bot, "_update_notice_sent", False):
         bot._update_notice_sent = True
         try:
@@ -1224,13 +1226,47 @@ async def farm_panel(interaction: discord.Interaction) -> None:
     await interaction.followup.send(embed=build_panel_embed(info, error), view=PanelView(info))
 
 
+_last_crash_notice = 0.0
+
+
+async def _notify_channel(text: str, min_interval: float = 600.0) -> None:
+    """在控制頻道發一則提醒（有頻率限制），失敗就算了。"""
+    global _last_crash_notice
+    if time.time() - _last_crash_notice < min_interval:
+        return
+    _last_crash_notice = time.time()
+    try:
+        channel = bot.get_channel(TARGET_CHANNEL_ID) or await bot.fetch_channel(TARGET_CHANNEL_ID)
+        await channel.send(text[:1800])
+    except Exception:
+        pass
+
+
 @tasks.loop(seconds=60)
 async def periodic_report() -> None:
     # 任何未預期的例外都不能讓排程停掉（discord.py 的 tasks.loop 遇到未處理例外就會永久停止）
     try:
         await _periodic_report_once()
     except Exception as exc:
-        print(f"Periodic report crashed (loop kept alive): {type(exc).__name__}: {exc}")
+        _discord_log(f"快照排程發生例外（排程繼續）：{type(exc).__name__}: {exc}")
+        await _notify_channel(f"⚠️ 快照排程發生例外但已自動繼續：{type(exc).__name__}: {exc}")
+
+
+@tasks.loop(minutes=5)
+async def _report_guard() -> None:
+    """保險：如果快照排程因任何原因停了，自動重新啟動並在頻道說一聲。"""
+    try:
+        if not periodic_report.is_running():
+            _discord_log("偵測到快照排程已停止，自動重新啟動")
+            periodic_report.start()
+            await _notify_channel("⚠️ 偵測到快照排程曾經停止，已自動重新啟動。", min_interval=60.0)
+    except Exception as exc:
+        _discord_log(f"排程保險檢查失敗：{type(exc).__name__}: {exc}")
+
+
+@_report_guard.before_loop
+async def _before_report_guard() -> None:
+    await bot.wait_until_ready()
 
 
 async def _periodic_report_once() -> None:
@@ -1278,7 +1314,7 @@ async def _periodic_report_once() -> None:
         last_delivery_failed = False
     except Exception as exc:
         last_delivery_failed = True
-        print(f"Periodic report failed: {type(exc).__name__}: {exc}")
+        _discord_log(f"快照傳送失敗：{type(exc).__name__}: {exc}")
 
 
 @periodic_report.before_loop
@@ -1352,6 +1388,8 @@ def stop_embedded_discord_bot() -> None:
     if loop is not None and loop.is_running():
         async def _close() -> None:
             try:
+                if _report_guard.is_running():
+                    _report_guard.cancel()
                 if periodic_report.is_running():
                     periodic_report.cancel()
             finally:
