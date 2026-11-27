@@ -189,7 +189,25 @@ class FirebaseRemote:
             self.log(f"§e回報指令結果失敗：{type(exc).__name__}: {exc}")
 
     # ───────── 截圖 ─────────
+    def _upload_shot(self, raw: bytes, mime: str, extra: dict | None = None) -> dict:
+        if len(raw) > SHOT_MAX_BYTES:
+            return {"ok": False, "message": f"截圖太大（{len(raw) // 1024} KB）"}
+        data = {"mime": mime, "data": base64.b64encode(raw).decode("ascii"), "ts": {".sv": "timestamp"}}
+        data.update(extra or {})
+        self._put_root(f"shots/{self.device_id}", data)
+        return {"ok": True, "message": f"截圖已更新（{len(raw) // 1024} KB）"}
+
     def _screenshot(self, args: dict) -> dict:
+        """預設：整個螢幕（電腦端自己擷取）。args.mode == "game"：只截 Minecraft 遊戲畫面。"""
+        if args.get("mode") != "game":
+            try:
+                raw, mime = capture_screen()
+                return self._upload_shot(raw, mime)
+            except Exception as exc:
+                self.log(f"§e整個螢幕截圖失敗，改截遊戲畫面：{type(exc).__name__}: {exc}")
+        return self._game_screenshot(args)
+
+    def _game_screenshot(self, args: dict) -> dict:
         handler = self.handlers.get("screenshot")
         if handler is None:
             return {"ok": False, "message": "這台電腦沒有提供截圖"}
@@ -215,8 +233,71 @@ class FirebaseRemote:
             raw, mime = buffer.getvalue(), "image/jpeg"
         except Exception:
             pass
-        if len(raw) > SHOT_MAX_BYTES:
-            return {"ok": False, "message": f"截圖太大（{len(raw) // 1024} KB），請在電腦安裝 Pillow 讓它自動縮小"}
-        self._put_root(f"shots/{self.device_id}", {"mime": mime, "data": base64.b64encode(raw).decode("ascii"),
-                           "ts": {".sv": "timestamp"}, "scoreboard": info.get("scoreboard")})
-        return {"ok": True, "message": f"截圖已更新（{len(raw) // 1024} KB）"}
+        return self._upload_shot(raw, mime, {"scoreboard": info.get("scoreboard")})
+
+
+# ───────── 整個螢幕擷取（不需安裝任何套件）─────────
+SCREEN_MAX_WIDTH = 1600
+SCREEN_JPEG_QUALITY = 70
+
+_PS_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition 'using System.Runtime.InteropServices; public class FbDpi { [DllImport("user32.dll")] public static extern bool SetProcessDPIAware(); }'
+[FbDpi]::SetProcessDPIAware() | Out-Null
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+$v = [System.Windows.Forms.SystemInformation]::VirtualScreen
+$bmp = New-Object System.Drawing.Bitmap $v.Width, $v.Height
+$g = [System.Drawing.Graphics]::FromImage($bmp)
+$g.CopyFromScreen($v.Left, $v.Top, 0, 0, $bmp.Size)
+$w = [Math]::Min($v.Width, __MAXW__)
+$h = [int]($v.Height * $w / $v.Width)
+$out = New-Object System.Drawing.Bitmap $w, $h
+$g2 = [System.Drawing.Graphics]::FromImage($out)
+$g2.InterpolationMode = 'HighQualityBicubic'
+$g2.DrawImage($bmp, 0, 0, $w, $h)
+$enc = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' }
+$p = New-Object System.Drawing.Imaging.EncoderParameters 1
+$p.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, [long]__Q__)
+$out.Save('__OUT__', $enc, $p)
+"""
+
+
+def capture_screen() -> tuple[bytes, str]:
+    """擷取整個桌面（含多螢幕），回傳 (JPEG bytes, mime)。Windows 用內建 PowerShell；macOS 用 screencapture。"""
+    import os
+    import subprocess
+    import sys
+    import tempfile
+
+    fd, out = tempfile.mkstemp(suffix=".jpg", prefix="farmbot_screen_")
+    os.close(fd)
+    try:
+        if sys.platform.startswith("win"):
+            script = (_PS_SCRIPT.replace("__MAXW__", str(SCREEN_MAX_WIDTH))
+                      .replace("__Q__", str(SCREEN_JPEG_QUALITY)).replace("__OUT__", out.replace("'", "''")))
+            encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                 "-EncodedCommand", encoded],
+                capture_output=True, timeout=25, creationflags=0x08000000)      # CREATE_NO_WINDOW
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout or b"").decode("utf-8", "replace").strip()[:200]
+                raise RemoteError(f"PowerShell 截圖失敗：{detail}")
+        elif sys.platform == "darwin":
+            subprocess.run(["screencapture", "-x", "-t", "jpg", out], check=True, timeout=15)
+            # 縮小並壓成 JPEG（Retina 螢幕原圖很大）；只截主螢幕。
+            # 注意：macOS 需在「系統設定 → 隱私權與安全性 → 螢幕錄製」允許啟動 Minecraft 的 App，否則只會截到桌布。
+            subprocess.run(["sips", "-s", "format", "jpeg", "-s", "formatOptions", str(SCREEN_JPEG_QUALITY),
+                            "-Z", str(SCREEN_MAX_WIDTH), out], capture_output=True, timeout=15)
+        else:
+            from PIL import ImageGrab                                           # Linux：需要 Pillow
+            ImageGrab.grab(all_screens=True).convert("RGB").save(out, "JPEG", quality=SCREEN_JPEG_QUALITY)
+        raw = Path(out).read_bytes()
+        if not raw:
+            raise RemoteError("擷取到的畫面是空的")
+        return raw, "image/jpeg"
+    finally:
+        try:
+            os.remove(out)
+        except OSError:
+            pass
