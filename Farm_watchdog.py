@@ -439,6 +439,628 @@ def watchdog_ban_tick(force_disconnect: bool = False) -> None:
         echo(f"§eHypixel 倒數攔截已執行：{format_ban_duration(remaining)}")
 
 
+# ===== 重新加入伺服器（停在主畫面／斷線畫面時） =====
+# 平常用 Discord 的 /rejoin 手動觸發。想要掉線就自動重連的話，把下面改成 True：
+# 自動模式只在「離線前 F8 為開」、沒有 Hypixel 倒數攔截時才會重連；結果會同時發到聊天欄與 Discord 頻道。
+AUTO_REJOIN_ENABLED = False
+REJOIN_ABSENT_SECONDS = 15.0                 # 離開世界超過這麼久才開始重連（避免伺服器轉移時誤判）
+REJOIN_DELAYS = [0.0, 30.0, 90.0, 180.0, 300.0]   # 各次嘗試之間的等待秒數（之後都用最後一個）
+REJOIN_MAX_ATTEMPTS = 10                     # 同一次斷線最多嘗試幾次，之後放棄並通知
+REJOIN_CONNECT_WAIT = 25.0                   # 每次嘗試後至少等這麼久再判斷是否成功
+REJOIN_DEFAULT_ADDRESS = "mc.hypixel.net"    # 從沒記錄過伺服器位址時使用
+REJOIN_SERVER_FILE = ROOT / "Farm_last_server.json"
+
+_REJOIN_WORLD_POLL = r"""
+mc = JavaClass("net.minecraft.client.Minecraft").getInstance()
+server = mc.getCurrentServer()
+ip = ""
+if server is not None and server.ip is not None:
+    ip = str(server.ip)
+flag = "0"
+if mc.level is not None and mc.player is not None:
+    flag = "1"
+out = flag + "|" + ip
+out
+"""
+
+_REJOIN_SCRIPT = r"""
+Minecraft = JavaClass("net.minecraft.client.Minecraft")
+System = JavaClass("java.lang.System")
+mc = Minecraft.getInstance()
+MY_GEN = str(System.nanoTime())
+System.setProperty("farmbot.rejoin.gen", MY_GEN)
+
+def short(e):
+    s = str(e).split("\n")[0]
+    if len(s) > 100:
+        return s[:100]
+    return s
+
+def make_data(addr_text):
+    ServerData = JavaClass("net.minecraft.client.multiplayer.ServerData")
+    try:
+        DataType = JavaClass("net.minecraft.client.multiplayer.ServerData$Type")
+        return ServerData("FarmBot", addr_text, DataType.OTHER)
+    except Exception as e1:
+        pass
+    return ServerData("FarmBot", addr_text, False)
+
+def do_connect(addr_text):
+    ConnectScreen = JavaClass("net.minecraft.client.gui.screens.ConnectScreen")
+    ServerAddress = JavaClass("net.minecraft.client.multiplayer.resolver.ServerAddress")
+    TitleScreen = JavaClass("net.minecraft.client.gui.screens.TitleScreen")
+    addr = ServerAddress.parseString(addr_text)
+    data = make_data(addr_text)
+    parent = TitleScreen()
+    errs = ""
+    try:
+        ConnectScreen.startConnecting(parent, mc, addr, data, False, None)
+        return "ok startConnecting(6 args)"
+    except Exception as e:
+        errs = errs + "6args: " + short(e) + " | "
+    try:
+        ConnectScreen.startConnecting(parent, mc, addr, data, False)
+        return "ok startConnecting(5 args)"
+    except Exception as e:
+        errs = errs + "5args: " + short(e)
+    return "err " + errs
+
+def on_tick(*args):
+    try:
+        if System.getProperty("farmbot.rejoin.gen") != MY_GEN:
+            return
+        req = System.getProperty("farmbot.rejoin.req")
+        if req is None:
+            return
+        System.clearProperty("farmbot.rejoin.req")
+        System.setProperty("farmbot.rejoin.res", do_connect(str(req)))
+    except Exception as e:
+        System.setProperty("farmbot.rejoin.res", "err " + short(e))
+
+add_event_listener("tick", on_tick)
+"""
+
+_REJOIN_ADDR_RE = re.compile(r"^[A-Za-z0-9._:-]{3,100}$")
+
+
+def _rejoin_notify(text: str) -> None:
+    """聊天欄＋Discord 頻道各發一次（Discord 不在或失敗就算了）。"""
+    try:
+        echo(text)
+    except Exception:
+        pass
+    loop = _DISCORD_LOOP
+    if loop is not None and loop.is_running():
+        try:
+            asyncio.run_coroutine_threadsafe(_notify_channel(text, 0.0), loop)
+        except Exception:
+            pass
+
+
+def _rejoin_blocked_by_ban() -> bool:
+    deadline = _BAN_DEADLINE_AT
+    return deadline is not None and not _BAN_LOCAL_PAUSED and (deadline - time.time()) > 0
+
+
+class _RejoinManager:
+    def __init__(self) -> None:
+        self.script_started = False
+        self.absent_since: float | None = None
+        self.attempts = 0
+        self.next_at = 0.0
+        self.next_poll = 0.0
+        self.gave_up = False
+        self.skip_notified = ""
+        self.manual_since: float | None = None
+        self.last_server = self._load_server()
+
+    @staticmethod
+    def _load_server() -> str:
+        try:
+            value = str(json.loads(REJOIN_SERVER_FILE.read_text(encoding="utf-8")).get("address", "")).strip()
+            return value if _REJOIN_ADDR_RE.match(value) else ""
+        except Exception:
+            return ""
+
+    def _save_server(self, address: str) -> None:
+        self.last_server = address
+        try:
+            REJOIN_SERVER_FILE.write_text(json.dumps({"address": address}), encoding="utf-8")
+        except OSError:
+            pass
+
+    def _request_connect(self, address: str) -> str:
+        if not self.script_started:
+            eps(_REJOIN_SCRIPT)
+            self.script_started = True
+        prop = 'JavaClass("java.lang.System")'
+        eps(f'{prop}.clearProperty("farmbot.rejoin.res")')
+        eps(f'{prop}.setProperty("farmbot.rejoin.req", "{address}")')
+        deadline = time.time() + 6.0
+        while time.time() < deadline:
+            time.sleep(0.2)
+            result = eps(f'{prop}.getProperty("farmbot.rejoin.res")')
+            if result:
+                return str(result)
+        return "err 逾時（遊戲 tick 沒有回應）"
+
+    def _reset(self) -> None:
+        self.absent_since = None
+        self.attempts = 0
+        self.gave_up = False
+        self.skip_notified = ""
+
+    def manual_rejoin(self, address: str | None) -> dict:
+        """給 /rejoin 用：只能在 Watchdog 主迴圈呼叫（Minescript 呼叫限制）。"""
+        try:
+            raw = str(eps(_REJOIN_WORLD_POLL))
+        except Exception as exc:
+            return {"ok": False, "message": f"無法查詢遊戲狀態：{type(exc).__name__}: {exc}"}
+        if raw.partition("|")[0] == "1":
+            return {"ok": False, "message": "目前已經在遊戲世界裡，不需要重新加入。"}
+        if _rejoin_blocked_by_ban():
+            return {"ok": False, "message": "Hypixel 倒數攔截啟用中，連回去會立刻被攔截；請先用 /hypixel_ban_stop。"}
+        target = (address or "").strip() or self.last_server or REJOIN_DEFAULT_ADDRESS
+        if not _REJOIN_ADDR_RE.match(target):
+            return {"ok": False, "message": "伺服器位址格式不正確（只能有英數字、. : _ -）。"}
+        try:
+            result = self._request_connect(target)
+        except Exception as exc:
+            result = f"err {type(exc).__name__}: {exc}"
+        if result.startswith("ok"):
+            self.manual_since = time.monotonic()
+            self.next_poll = 0.0
+            return {"ok": True, "message": f"已送出連線要求 → {target}（{result}）。進入世界後會再通知。"}
+        return {"ok": False, "message": f"連線要求失敗 → {target}：{result}"}
+
+    def tick(self, last_f8: bool) -> None:
+        active = AUTO_REJOIN_ENABLED or self.manual_since is not None
+        now = time.monotonic()
+        if now < self.next_poll:
+            return
+        self.next_poll = now + (4.0 if active else 60.0)   # 沒啟用時只偶爾查一次，順便記錄伺服器位址
+        try:
+            raw = str(eps(_REJOIN_WORLD_POLL))
+        except Exception:
+            return
+        in_world, _, address = raw.partition("|")
+        address = address.strip()
+
+        if in_world == "1":
+            if address and address != self.last_server and _REJOIN_ADDR_RE.match(address):
+                self._save_server(address)
+            if self.manual_since is not None:
+                self.manual_since = None
+                _rejoin_notify("✅ 手動重連成功，已回到遊戲世界")
+            if self.absent_since is not None:
+                if self.attempts > 0:
+                    _rejoin_notify(f"✅ 已回到遊戲世界（共重連嘗試 {self.attempts} 次）")
+                self._reset()
+            return
+
+        # ---- 目前不在世界裡（主畫面／斷線畫面／載入中）----
+        if self.manual_since is not None and now - self.manual_since > 90.0:
+            self.manual_since = None
+            _rejoin_notify("⚠️ 手動重連 90 秒後仍沒進入世界，可以再用 /rejoin 試一次")
+        if not AUTO_REJOIN_ENABLED:
+            return
+        if self.absent_since is None:
+            self.absent_since = now
+            self.next_at = now + REJOIN_ABSENT_SECONDS
+            return
+        if self.gave_up or now < self.next_at:
+            return
+
+        if _rejoin_blocked_by_ban():
+            if self.skip_notified != "ban":
+                self.skip_notified = "ban"
+                _rejoin_notify("⏸️ 目前不在遊戲裡，但 Hypixel 倒數攔截啟用中，不自動重連")
+            return
+        if not last_f8:
+            if self.skip_notified != "f8":
+                self.skip_notified = "f8"
+                _rejoin_notify("⏸️ 目前不在遊戲裡，但離線前 F8 是關的，不自動重連")
+            return
+
+        if self.attempts >= REJOIN_MAX_ATTEMPTS:
+            self.gave_up = True
+            _rejoin_notify(f"❌ 自動重連已嘗試 {self.attempts} 次仍未成功，已放棄，請手動處理")
+            return
+
+        self.attempts += 1
+        address = self.last_server or REJOIN_DEFAULT_ADDRESS
+        try:
+            result = self._request_connect(address)
+        except Exception as exc:
+            result = f"err {type(exc).__name__}: {exc}"
+        delay = REJOIN_DELAYS[min(self.attempts, len(REJOIN_DELAYS) - 1)]
+        self.next_at = time.monotonic() + max(delay, REJOIN_CONNECT_WAIT)
+        _rejoin_notify(f"🔄 自動重連第 {self.attempts} 次 → {address}：{result}")
+
+
+_REJOIN = _RejoinManager()
+_REJOIN_REQUESTS: "queue.Queue[dict]" = queue.Queue()
+
+
+def request_rejoin(address: str | None = None, timeout: float = 45.0) -> dict:
+    """可從任何執行緒呼叫：把要求交給 Watchdog 主迴圈處理，並等結果。"""
+    box = {"event": threading.Event(), "address": address, "result": None}
+    _REJOIN_REQUESTS.put(box)
+    if not box["event"].wait(timeout):
+        return {"ok": False, "message": "Watchdog 主迴圈沒有回應（可能正在重啟）"}
+    return box["result"] or {"ok": False, "message": "沒有結果"}
+
+
+def _process_rejoin_requests() -> None:
+    while True:
+        try:
+            box = _REJOIN_REQUESTS.get_nowait()
+        except queue.Empty:
+            return
+        try:
+            box["result"] = _REJOIN.manual_rejoin(box.get("address"))
+        except Exception as exc:
+            box["result"] = {"ok": False, "message": f"處理重連失敗：{type(exc).__name__}: {exc}"}
+        finally:
+            box["event"].set()
+
+
+# ===== 遠端串流與操控（WebRTC P2P）=====
+# 畫面（影片）與鍵盤滑鼠（資料通道）都是電腦 ↔ 網頁直連，不經過 Firebase；
+# Firebase 只傳「連線握手」的幾 KB（走原本的 cmd/res），握手一律要簽名。
+# 需要套件：aiortc、mss、numpy → 在 Discord 執行 /install_remote 安裝。
+import hashlib
+import hmac
+
+STREAM_KEY = "c7610b5abb0abfb3e6045b55402b1a0e"   # 要和 farmbot_stream.html 裡的 STREAM_KEY 相同（私人倉庫才可寫在這裡）
+STREAM_FPS = 20
+STREAM_WIDTH = 1280                               # 影片寬度上限（高度依螢幕比例）
+STREAM_STUN = "stun:stun.l.google.com:19302"
+STREAM_OFFER_MAX_AGE = 120.0                      # 握手簽名的有效秒數
+LOOK_SENSITIVITY = 0.12                           # 滑鼠移動 1 像素 = 轉幾度
+INPUT_DEADMAN_SECONDS = 1.5                       # 網頁超過這麼久沒心跳，就放開所有按鍵
+
+_STREAM = {"loop": None, "pc": None, "channel": None, "track": None}
+_STREAM_USED_SIGS: dict[str, float] = {}
+_INPUT_QUEUE: "queue.Queue[dict]" = queue.Queue()
+_INPUT = {"enabled": False, "pressed": set(), "pulses": [], "last_seen": 0.0, "next_reassert": 0.0}
+_RUNTIME = {"f8": False}
+
+_KEYMAP = {
+    "KeyW": "key.forward", "KeyS": "key.back", "KeyA": "key.left", "KeyD": "key.right",
+    "Space": "key.jump", "ShiftLeft": "key.sneak", "ShiftRight": "key.sneak",
+    "ControlLeft": "key.sprint", "ControlRight": "key.sprint",
+    "KeyE": "key.inventory", "KeyQ": "key.drop", "KeyF": "key.swapOffhand",
+}
+for _n in range(1, 10):
+    _KEYMAP[f"Digit{_n}"] = f"key.hotbar.{_n}"
+_PULSE_KEYS = {"key.inventory", "key.drop", "key.swapOffhand"} | {f"key.hotbar.{_n}" for _n in range(1, 10)}
+
+
+def _stream_sign(*parts: str) -> str:
+    return hmac.new(STREAM_KEY.encode("utf-8"), ".".join(parts).encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _stream_send(payload: dict) -> None:
+    """從任何執行緒傳訊息給網頁（要丟回串流的 asyncio 執行緒）。"""
+    loop, channel = _STREAM.get("loop"), _STREAM.get("channel")
+    if loop is None or channel is None:
+        return
+    try:
+        loop.call_soon_threadsafe(lambda: channel.send(json.dumps(payload, ensure_ascii=False)))
+    except Exception:
+        pass
+
+
+def _stream_ensure_loop():
+    if _STREAM["loop"] is not None:
+        return _STREAM["loop"]
+    import asyncio
+    loop = asyncio.new_event_loop()
+
+    def _run() -> None:
+        asyncio.set_event_loop(loop)
+        loop.run_forever()
+
+    threading.Thread(target=_run, name="FarmBot-Stream", daemon=True).start()
+    _STREAM["loop"] = loop
+    return loop
+
+
+def _make_screen_track():
+    """螢幕擷取影片軌（持續在程式內擷取，才有辦法到 20fps）。套件要用到才載入。"""
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+    from fractions import Fraction
+
+    import av
+    import mss
+    import numpy as np
+    from aiortc import VideoStreamTrack
+
+    class ScreenTrack(VideoStreamTrack):
+        kind = "video"
+
+        def __init__(self) -> None:
+            super().__init__()
+            self._pool = ThreadPoolExecutor(max_workers=1)    # mss 要在同一條執行緒使用
+            self._sct = None
+            self._monitor = None
+            self._start = None
+            self._ts = 0
+            self._step = int(90000 / max(1, STREAM_FPS))
+
+        def _grab(self):
+            if self._sct is None:
+                self._sct = mss.mss()
+                self._monitor = self._sct.monitors[1]         # 主螢幕
+            shot = self._sct.grab(self._monitor)
+            array = np.frombuffer(shot.bgra, dtype=np.uint8).reshape(shot.height, shot.width, 4)
+            frame = av.VideoFrame.from_ndarray(array, format="bgra")
+            width = max(2, (min(STREAM_WIDTH, shot.width) // 2) * 2)
+            height = max(2, (int(shot.height * width / shot.width) // 2) * 2)
+            return frame.reformat(width=width, height=height, format="yuv420p")
+
+        async def recv(self):
+            now = time.time()
+            if self._start is None:
+                self._start = now
+                self._ts = 0
+            else:
+                self._ts += self._step
+                due = self._start + self._ts / 90000.0
+                if due - now > 0:
+                    await asyncio.sleep(due - now)
+                elif now - due > 1.0:                            # 落後太多：重設基準但時間戳不能倒退
+                    self._start = now - self._ts / 90000.0
+            frame = await asyncio.get_running_loop().run_in_executor(self._pool, self._grab)
+            frame.pts = self._ts
+            frame.time_base = Fraction(1, 90000)
+            return frame
+
+        def stop(self) -> None:
+            super().stop()
+            try:
+                self._pool.shutdown(wait=False)
+            except Exception:
+                pass
+
+    return ScreenTrack()
+
+
+async def _stream_close_peer() -> None:
+    pc, track = _STREAM.get("pc"), _STREAM.get("track")
+    _STREAM["pc"] = _STREAM["channel"] = _STREAM["track"] = None
+    _INPUT_QUEUE.put({"t": "release_all", "off": True})
+    if track is not None:
+        try:
+            track.stop()
+        except Exception:
+            pass
+    if pc is not None:
+        try:
+            await pc.close()
+        except Exception:
+            pass
+
+
+async def _stream_handle_offer(sdp: str, kind: str) -> dict:
+    from aiortc import RTCConfiguration, RTCIceServer, RTCPeerConnection, RTCSessionDescription
+
+    await _stream_close_peer()
+    pc = RTCPeerConnection(RTCConfiguration([RTCIceServer(urls=STREAM_STUN)]))
+    track = _make_screen_track()
+    _STREAM["pc"], _STREAM["track"] = pc, track
+    pc.addTrack(track)
+
+    @pc.on("datachannel")
+    def _on_channel(channel) -> None:
+        _STREAM["channel"] = channel
+
+        @channel.on("message")
+        def _on_message(message) -> None:
+            try:
+                data = json.loads(message)
+            except (TypeError, ValueError):
+                return
+            if isinstance(data, dict):
+                _INPUT["last_seen"] = time.monotonic()
+                if data.get("t") != "ping":
+                    _INPUT_QUEUE.put(data)
+
+        @channel.on("close")
+        def _on_close() -> None:
+            _INPUT_QUEUE.put({"t": "release_all", "off": True})
+
+    @pc.on("connectionstatechange")
+    async def _on_state() -> None:
+        if pc.connectionState in ("failed", "closed") and _STREAM.get("pc") is pc:
+            await _stream_close_peer()
+
+    await pc.setRemoteDescription(RTCSessionDescription(sdp=sdp, type=kind))
+    answer = await pc.createAnswer()
+    await pc.setLocalDescription(answer)
+    return {"sdp": pc.localDescription.sdp, "type": pc.localDescription.type}
+
+
+def _remote_stream_offer(args: dict) -> dict:
+    """網頁送來的簽名握手（走 Firebase cmd）。驗證通過才會建立 WebRTC 連線。"""
+    sdp, kind, ts, sig = args.get("sdp"), args.get("type"), args.get("ts"), args.get("sig")
+    if not (isinstance(sdp, str) and isinstance(kind, str) and isinstance(sig, str)
+            and isinstance(ts, (int, float)) and len(sdp) < 60000):
+        return {"ok": False, "message": "握手資料格式不正確"}
+    if abs(time.time() * 1000 - ts) > STREAM_OFFER_MAX_AGE * 1000:
+        return {"ok": False, "message": "握手已過期（請確認電腦與裝置時間正確）"}
+    expected = _stream_sign("offer", str(int(ts)), sdp)
+    if not hmac.compare_digest(expected, sig):
+        return {"ok": False, "message": "簽名錯誤：金鑰不一致"}
+    now = time.time()
+    for key in [k for k, t in _STREAM_USED_SIGS.items() if now - t > 600]:
+        _STREAM_USED_SIGS.pop(key, None)
+    if sig in _STREAM_USED_SIGS:
+        return {"ok": False, "message": "重複的握手，已忽略"}
+    _STREAM_USED_SIGS[sig] = now
+
+    try:
+        import aiortc, av, mss, numpy      # noqa: F401  只是檢查套件在不在
+    except ImportError as exc:
+        return {"ok": False, "message": f"電腦缺少套件 {exc.name}，請在 Discord 執行 /install_remote"}
+    try:
+        import asyncio
+        loop = _stream_ensure_loop()
+        answer = asyncio.run_coroutine_threadsafe(_stream_handle_offer(sdp, kind), loop).result(timeout=25)
+    except Exception as exc:
+        return {"ok": False, "message": f"建立串流失敗：{type(exc).__name__}: {exc}"}
+    return {"ok": True, "answer": answer, "asig": _stream_sign("answer", str(int(ts)), answer["sdp"]),
+            "message": "串流握手完成"}
+
+
+def _remote_stream_close(_args: dict) -> dict:
+    loop = _STREAM.get("loop")
+    if loop is not None:
+        import asyncio
+        try:
+            asyncio.run_coroutine_threadsafe(_stream_close_peer(), loop).result(timeout=10)
+        except Exception:
+            pass
+    return {"ok": True, "message": "串流已關閉"}
+
+
+def _install_stream_packages() -> dict:
+    import subprocess
+    import sys
+    cmd = [sys.executable, "-m", "pip", "install", "aiortc", "mss", "numpy"]
+    flags = 0x08000000 if sys.platform.startswith("win") else 0
+
+    def _run(extra: list) -> "subprocess.CompletedProcess":
+        return subprocess.run(cmd + extra, capture_output=True, text=True, timeout=900, creationflags=flags)
+
+    try:
+        proc = _run([])
+        output = (proc.stdout or "") + (proc.stderr or "")
+        if proc.returncode != 0 and "externally-managed-environment" in output:
+            proc = _run(["--break-system-packages"])
+            output = (proc.stdout or "") + (proc.stderr or "")
+    except Exception as exc:
+        return {"ok": False, "message": f"安裝程序無法執行：{type(exc).__name__}: {exc}"}
+    tail = " / ".join(line.strip() for line in output.strip().splitlines()[-4:])
+    return {"ok": proc.returncode == 0, "message": f"{sys.executable}：{tail}"[:1500]}
+
+
+# ───── 輸入注入（只能在 Watchdog 主迴圈呼叫 Minescript）─────
+def _input_release_all(ms, reason: str = "") -> None:
+    for key in list(_INPUT["pressed"]):
+        try:
+            ms.press_key_bind(key, False)
+        except Exception:
+            pass
+    _INPUT["pressed"].clear()
+    _INPUT["pulses"].clear()
+    if reason:
+        echo(f"§e遠端操控：已放開所有按鍵（{reason}）")
+
+
+def _input_press(ms, key: str, down: bool) -> None:
+    try:
+        ms.press_key_bind(key, down)
+    except Exception as exc:
+        echo(f"§c遠端操控按鍵失敗 {key}：{type(exc).__name__}: {exc}")
+        return
+    if down:
+        _INPUT["pressed"].add(key)
+    else:
+        _INPUT["pressed"].discard(key)
+
+
+def _process_stream_input() -> None:
+    """每圈主迴圈呼叫一次；沒事做時立刻返回。"""
+    now = time.monotonic()
+    if _INPUT_QUEUE.empty() and not _INPUT["pressed"] and not _INPUT["pulses"]:
+        return
+    try:
+        import minescript as ms
+    except Exception:
+        return
+    dx = dy = 0.0
+    while True:
+        try:
+            event = _INPUT_QUEUE.get_nowait()
+        except queue.Empty:
+            break
+        kind = event.get("t")
+        if kind == "release_all":
+            _input_release_all(ms)
+            if event.get("off"):
+                _INPUT["enabled"] = False
+            continue
+        if kind == "control":
+            if event.get("on"):
+                if _RUNTIME["f8"]:
+                    _stream_send({"t": "control", "ok": False, "message": "Farm 的 F8 還開著，請先關閉再操控"})
+                else:
+                    _INPUT["enabled"] = True
+                    _stream_send({"t": "control", "ok": True})
+                    echo("§e遠端操控已開啟")
+            else:
+                _INPUT["enabled"] = False
+                _input_release_all(ms, "操控模式關閉")
+                _stream_send({"t": "control", "ok": True, "on": False})
+            continue
+        if not _INPUT["enabled"]:
+            continue
+        if kind == "key":
+            key = _KEYMAP.get(str(event.get("code", "")))
+            if key is None:
+                continue
+            down = bool(event.get("down"))
+            if key in _PULSE_KEYS:
+                if down:
+                    _input_press(ms, key, True)
+                    _INPUT["pulses"].append((now + 0.08, key))
+            else:
+                _input_press(ms, key, down)
+        elif kind == "mouse":
+            try:
+                dx += float(event.get("dx", 0))
+                dy += float(event.get("dy", 0))
+            except (TypeError, ValueError):
+                pass
+        elif kind == "click":
+            key = "key.attack" if event.get("btn") == 0 else "key.use" if event.get("btn") == 2 else None
+            if key:
+                _input_press(ms, key, bool(event.get("down")))
+        elif kind == "chat":
+            text = str(event.get("text", ""))[:256].strip()
+            if text:
+                try:
+                    ms.chat(text)
+                except Exception as exc:
+                    echo(f"§c遠端聊天送出失敗：{type(exc).__name__}: {exc}")
+
+    if (dx or dy) and _INPUT["enabled"]:
+        try:
+            yaw, pitch = ms.player_orientation()
+            ms.player_set_orientation(yaw + dx * LOOK_SENSITIVITY, max(-90.0, min(90.0, pitch + dy * LOOK_SENSITIVITY)))
+        except Exception as exc:
+            echo(f"§c遠端轉視角失敗：{type(exc).__name__}: {exc}")
+
+    for due, key in [p for p in _INPUT["pulses"] if p[0] <= now]:
+        _input_press(ms, key, False)
+        _INPUT["pulses"].remove((due, key))
+
+    if _INPUT["pressed"]:
+        if now - _INPUT["last_seen"] > INPUT_DEADMAN_SECONDS:
+            _input_release_all(ms, "網頁沒有回應")
+        elif now >= _INPUT["next_reassert"]:
+            _INPUT["next_reassert"] = now + 0.25            # 進出選單時遊戲會清掉按鍵狀態，定期補按
+            for key in list(_INPUT["pressed"]):
+                if key not in _PULSE_KEYS:
+                    try:
+                        ms.press_key_bind(key, True)
+                    except Exception:
+                        pass
+
+
 def run_watchdog() -> bool:
     if not CONTROL_SECRET:
         echo("§cFarm watchdog 未啟動：.env 缺少 FARMBOT_CONTROL_SECRET")
@@ -469,6 +1091,11 @@ def run_watchdog() -> bool:
                     shutdown_everything("F9")
                     return False
             _process_discord_restart_queue()
+            _process_rejoin_requests()
+            try:
+                _process_stream_input()
+            except Exception as exc:
+                echo(f"§c遠端操控處理失敗：{type(exc).__name__}: {exc}")
             if _FULL_RESTART_REQUEST.is_set():
                 return _perform_full_restart()      # True → main() 會重新啟動 Watchdog 自己
             try:
@@ -517,6 +1144,11 @@ def run_watchdog() -> bool:
                 continue
 
             watchdog_ban_tick()
+            _RUNTIME["f8"] = bool(last_f8)
+            try:
+                _REJOIN.tick(last_f8)
+            except Exception as exc:
+                echo(f"§c自動重連檢查失敗：{type(exc).__name__}: {exc}")
             now = time.monotonic()
 
             if health_job is None:
@@ -900,6 +1532,11 @@ def _remote_restart(_args: dict) -> dict:
     return {"ok": bool(result.get("ok")), "message": result.get("message") or result.get("error") or ""}
 
 
+def _remote_rejoin(args: dict) -> dict:
+    address = args.get("address") if isinstance(args.get("address"), str) else None
+    return request_rejoin(address)
+
+
 def _remote_update(_args: dict) -> dict:
     result = _run_remote_update()
     files = list(result.get("files") or [])
@@ -942,6 +1579,7 @@ def _start_remote_bridge() -> None:
         handlers = {
             "status": _remote_status, "toggle": _remote_toggle, "add_time": _remote_add_time,
             "restart": _remote_restart, "update": _remote_update, "screenshot": _remote_screenshot,
+            "rejoin": _remote_rejoin, "stream_offer": _remote_stream_offer, "stream_close": _remote_stream_close,
         }
         remote = module.FirebaseRemote(read_env(), handlers, log=echo, health_fn=_remote_health)
         if remote.start():
@@ -978,6 +1616,27 @@ async def update_command(interaction: discord.Interaction) -> None:
     if need_restart:
         _FULL_RESTART_FILES[:] = files
         _FULL_RESTART_REQUEST.set()     # 交給 Watchdog 主執行緒執行（execute 只能在那裡呼叫）
+
+
+@bot.tree.command(name="rejoin", description="讓停在主畫面／斷線畫面的 Minecraft 重新加入伺服器")
+@app_commands.describe(address="伺服器位址；留空 = 上次連的伺服器（沒記錄過就用 mc.hypixel.net）")
+async def rejoin_command(interaction: discord.Interaction, address: str | None = None) -> None:
+    if not await is_authorized(interaction):
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    result = await asyncio.to_thread(request_rejoin, address)
+    prefix = "✅ " if result.get("ok") else "❌ "
+    await interaction.followup.send(prefix + str(result.get("message") or ""), ephemeral=True)
+
+
+@bot.tree.command(name="install_remote", description="在電腦上安裝遠端串流需要的套件（aiortc、mss、numpy）")
+async def install_remote_command(interaction: discord.Interaction) -> None:
+    if not await is_authorized(interaction):
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    result = await asyncio.to_thread(_install_stream_packages)
+    prefix = "✅ 安裝完成：" if result.get("ok") else "❌ 安裝失敗："
+    await interaction.followup.send(prefix + str(result.get("message") or ""), ephemeral=True)
 
 
 @bot.tree.command(name="farm_status", description="查看 Farm.py 開關與工作狀態")
