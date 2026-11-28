@@ -579,7 +579,7 @@ class _RejoinManager:
         deadline = time.time() + 6.0
         while time.time() < deadline:
             time.sleep(0.2)
-            result = eps(f'{prop}.getProperty("farmbot.rejoin.res")')
+            result = _read_java_property("farmbot.rejoin.res")
             if result:
                 return str(result)
         return "err 逾時（遊戲 tick 沒有回應）"
@@ -1213,6 +1213,18 @@ def on_tick(*args):
 add_event_listener("tick", on_tick)
 """
 
+def _read_java_property(name: str):
+    """讀 Java System property。腳本必須以「變數名稱」結尾才會回傳該值；
+    若結尾是函式呼叫，eval_pyjinn_script 會回傳 Script 物件而不是值。"""
+    value = eps(f'v = JavaClass("java.lang.System").getProperty("{name}")\nv')
+    if value is None:
+        return None
+    text = str(value)
+    if text.startswith("org.pyjinn.interpreter.Script@"):
+        return None
+    return text
+
+
 _PROBE_REQUESTS: "queue.Queue[dict]" = queue.Queue()
 _PROBE = {"box": None, "started": 0.0, "next_poll": 0.0}
 
@@ -1257,7 +1269,7 @@ def _process_frame_probe() -> None:
         return
     _PROBE["next_poll"] = now + 1.0
     try:
-        report = eps('JavaClass("java.lang.System").getProperty("farmbot.probe.report")')
+        report = _read_java_property("farmbot.probe.report")
     except Exception as exc:
         _probe_finish(False, f"讀取報告失敗：{type(exc).__name__}: {exc}")
         return
