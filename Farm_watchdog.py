@@ -1061,6 +1061,212 @@ def _process_stream_input() -> None:
                         pass
 
 
+# ===== 影格探測（研究「直接在遊戲程序內讀取畫面」可不可行、能多快）=====
+# Discord 的 /frame_probe 會在遊戲內用 Screenshot.takeScreenshot 連續讀取幾秒，回報：
+# 找不到主畫面緩衝區的方法名稱、NativeImage 有哪些批次讀取像素的方法、實際 fps 與延遲、降低解析度的效果。
+_FRAME_PROBE_SCRIPT = r"""
+Minecraft = JavaClass("net.minecraft.client.Minecraft")
+Screenshot = JavaClass("net.minecraft.client.Screenshot")
+System = JavaClass("java.lang.System")
+mc = Minecraft.getInstance()
+MY_GEN = str(System.nanoTime())
+System.setProperty("farmbot.probe.gen", MY_GEN)
+
+lines = ""
+started = False
+finished = False
+ticks = 0
+rt = None
+phase = 0
+inflight = 0
+req_ns = 0
+stats = {}
+first_done = {}
+
+def L(s):
+    global lines
+    lines = lines + str(s) + "\n"
+
+def cut(s, n):
+    s = str(s).split("\n")[0]
+    if len(s) > n:
+        return s[:n]
+    return s
+
+def find_rt():
+    owners = [("Minecraft", mc)]
+    try:
+        owners.append(("GameRenderer", mc.gameRenderer))
+    except Exception as e:
+        L("mc.gameRenderer not readable: " + cut(e, 100))
+    for pair in owners:
+        try:
+            for meth in pair[1].getClass().getMethods():
+                if meth.getParameterCount() == 0 and str(meth.getReturnType().getSimpleName()) == "RenderTarget":
+                    L("RenderTarget accessor: " + pair[0] + "." + str(meth.getName()) + "()")
+                    return meth.invoke(pair[1])
+        except Exception as e:
+            L("scan " + pair[0] + " failed: " + cut(e, 100))
+    return None
+
+def describe_image(img):
+    L("image: " + str(img.getClass().getName()) + " " + str(img.getWidth()) + "x" + str(img.getHeight()))
+    names = ""
+    for m in img.getClass().getMethods():
+        n = str(m.getName())
+        if "ixel" in n or "yte" in n or "ointer" in n or "ormat" in n or n.startswith("write") or n.startswith("as"):
+            names = names + n + "/" + str(m.getParameterCount()) + ":" + str(m.getReturnType().getSimpleName()) + " "
+    L("NativeImage candidates: " + names)
+    for name in ["getPixels", "getPixelsABGR", "getPixelsRGBA", "makePixelArray", "getPointer", "asByteArray"]:
+        try:
+            mm = img.getClass().getMethod(name)
+            t0 = System.nanoTime()
+            out = mm.invoke(img)
+            dt = (System.nanoTime() - t0) / 1000000.0
+            kind = "null"
+            if out is not None:
+                kind = str(out.getClass().getSimpleName())
+            L("  " + name + ": ok type=" + kind + " time=" + str(dt) + "ms")
+        except Exception as e:
+            L("  " + name + ": n/a (" + cut(e, 60) + ")")
+
+def on_img(img):
+    global inflight
+    try:
+        lat = (System.nanoTime() - req_ns) / 1000000.0
+        s = stats[phase]
+        s["got"] = s["got"] + 1
+        s["lat"] = s["lat"] + lat
+        if phase not in first_done:
+            first_done[phase] = True
+            L("phase " + str(phase) + " first frame: " + str(img.getWidth()) + "x" + str(img.getHeight()))
+            if phase == 1:
+                describe_image(img)
+    except Exception as e:
+        L("callback error: " + cut(e, 120))
+    try:
+        img.close()
+    except Exception as e:
+        L("close failed: " + cut(e, 80))
+    inflight = 0
+
+def request():
+    global inflight, req_ns
+    stats[phase]["req"] = stats[phase]["req"] + 1
+    inflight = 1
+    req_ns = System.nanoTime()
+    if phase == 1:
+        Screenshot.takeScreenshot(rt, on_img)
+    else:
+        Screenshot.takeScreenshot(rt, 2, on_img)
+
+def summary(p, label):
+    s = stats[p]
+    if s["req"] == 0:
+        return label + ": not run"
+    avg = 0.0
+    if s["got"] > 0:
+        avg = s["lat"] / s["got"]
+    return label + ": requested=" + str(s["req"]) + " delivered=" + str(s["got"]) + " avg_latency=" + str(avg) + "ms"
+
+def on_tick(*args):
+    global ticks, started, finished, rt, phase, inflight
+    if finished:
+        return
+    if System.getProperty("farmbot.probe.gen") != MY_GEN:
+        return
+    if not started:
+        if System.getProperty("farmbot.probe.req") is None:
+            return
+        System.clearProperty("farmbot.probe.req")
+        started = True
+        stats[1] = {"req": 0, "got": 0, "lat": 0.0}
+        stats[2] = {"req": 0, "got": 0, "lat": 0.0}
+        rt = find_rt()
+        if rt is None:
+            L("FAILED: no RenderTarget found")
+            finished = True
+            System.setProperty("farmbot.probe.report", lines)
+            return
+    ticks += 1
+    try:
+        if ticks <= 80:
+            phase = 1
+        elif ticks <= 100:
+            phase = 0
+        elif ticks <= 180:
+            phase = 2
+        else:
+            phase = 0
+        if phase != 0 and inflight == 0:
+            request()
+        if ticks > 190:
+            finished = True
+            L(summary(1, "full-size  (60-80 ticks)"))
+            L(summary(2, "downscale x2 (80 ticks)"))
+            System.setProperty("farmbot.probe.report", lines)
+    except Exception as e:
+        L("tick error: " + cut(e, 150))
+        finished = True
+        System.setProperty("farmbot.probe.report", lines)
+
+add_event_listener("tick", on_tick)
+"""
+
+_PROBE_REQUESTS: "queue.Queue[dict]" = queue.Queue()
+_PROBE = {"box": None, "started": 0.0, "next_poll": 0.0}
+
+
+def request_frame_probe(timeout: float = 70.0) -> dict:
+    """可從任何執行緒呼叫：交給 Watchdog 主迴圈執行，並等報告。"""
+    box = {"event": threading.Event(), "result": None}
+    _PROBE_REQUESTS.put(box)
+    if not box["event"].wait(timeout):
+        return {"ok": False, "message": "探測逾時，Watchdog 沒有回應"}
+    return box["result"] or {"ok": False, "message": "沒有結果"}
+
+
+def _probe_finish(ok: bool, message: str) -> None:
+    box = _PROBE["box"]
+    _PROBE["box"] = None
+    if box is not None:
+        box["result"] = {"ok": ok, "message": message}
+        box["event"].set()
+
+
+def _process_frame_probe() -> None:
+    """每圈主迴圈呼叫；探測進行中每秒才查一次結果，避免拖慢迴圈。"""
+    now = time.monotonic()
+    if _PROBE["box"] is None:
+        try:
+            box = _PROBE_REQUESTS.get_nowait()
+        except queue.Empty:
+            return
+        prop = 'JavaClass("java.lang.System")'
+        try:
+            eps(_FRAME_PROBE_SCRIPT)
+            eps(f'{prop}.clearProperty("farmbot.probe.report")')
+            eps(f'{prop}.setProperty("farmbot.probe.req", "1")')
+        except Exception as exc:
+            box["result"] = {"ok": False, "message": f"探測腳本啟動失敗：{type(exc).__name__}: {exc}"}
+            box["event"].set()
+            return
+        _PROBE.update(box=box, started=now, next_poll=now + 1.0)
+        return
+    if now < _PROBE["next_poll"]:
+        return
+    _PROBE["next_poll"] = now + 1.0
+    try:
+        report = eps('JavaClass("java.lang.System").getProperty("farmbot.probe.report")')
+    except Exception as exc:
+        _probe_finish(False, f"讀取報告失敗：{type(exc).__name__}: {exc}")
+        return
+    if report:
+        _probe_finish(True, str(report))
+    elif now - _PROBE["started"] > 45.0:
+        _probe_finish(False, "探測逾時：遊戲 tick 沒有跑完（可能在暫停畫面或遊戲卡住）")
+
+
 def run_watchdog() -> bool:
     if not CONTROL_SECRET:
         echo("§cFarm watchdog 未啟動：.env 缺少 FARMBOT_CONTROL_SECRET")
@@ -1092,6 +1298,10 @@ def run_watchdog() -> bool:
                     return False
             _process_discord_restart_queue()
             _process_rejoin_requests()
+            try:
+                _process_frame_probe()
+            except Exception as exc:
+                echo(f"§c影格探測處理失敗：{type(exc).__name__}: {exc}")
             try:
                 _process_stream_input()
             except Exception as exc:
@@ -1637,6 +1847,18 @@ async def install_remote_command(interaction: discord.Interaction) -> None:
     result = await asyncio.to_thread(_install_stream_packages)
     prefix = "✅ 安裝完成：" if result.get("ok") else "❌ 安裝失敗："
     await interaction.followup.send(prefix + str(result.get("message") or ""), ephemeral=True)
+
+
+@bot.tree.command(name="frame_probe", description="測試能不能在遊戲程序內直接讀取畫面影格，並回報速度（約 20 秒）")
+async def frame_probe_command(interaction: discord.Interaction) -> None:
+    if not await is_authorized(interaction):
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    result = await asyncio.to_thread(request_frame_probe)
+    text = ("✅ 探測報告\n" if result.get("ok") else "❌ 探測失敗\n") + str(result.get("message") or "")
+    if len(text) > 1900:
+        text = text[:1897] + "..."
+    await interaction.followup.send(text, ephemeral=True)
 
 
 @bot.tree.command(name="farm_status", description="查看 Farm.py 開關與工作狀態")
