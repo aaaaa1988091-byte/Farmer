@@ -1226,15 +1226,20 @@ def _read_java_property(name: str):
 
 
 _PROBE_REQUESTS: "queue.Queue[dict]" = queue.Queue()
-_PROBE = {"box": None, "started": 0.0, "next_poll": 0.0}
+_PROBE = {"box": None, "started": 0.0, "next_poll": 0.0, "stage": "idle", "last_call": 0.0, "polls": 0, "last_raw": "none"}
 
 
-def request_frame_probe(timeout: float = 70.0) -> dict:
+def request_frame_probe(timeout: float = 75.0) -> dict:
     """可從任何執行緒呼叫：交給 Watchdog 主迴圈執行，並等報告。"""
     box = {"event": threading.Event(), "result": None}
+    _PROBE["stage"] = "queued"
     _PROBE_REQUESTS.put(box)
     if not box["event"].wait(timeout):
-        return {"ok": False, "message": "探測逾時，Watchdog 沒有回應"}
+        last = _PROBE["last_call"]
+        loop_age = "從未執行" if not last else f"{time.monotonic() - last:.1f} 秒前"
+        return {"ok": False, "message": (
+            f"探測逾時，Watchdog 沒有回應｜階段={_PROBE['stage']}｜主迴圈最近一次處理探測={loop_age}"
+            f"｜輪詢次數={_PROBE['polls']}｜最後讀到={_PROBE['last_raw']}")}
     return box["result"] or {"ok": False, "message": "沒有結果"}
 
 
@@ -1249,17 +1254,22 @@ def _probe_finish(ok: bool, message: str) -> None:
 def _process_frame_probe() -> None:
     """每圈主迴圈呼叫；探測進行中每秒才查一次結果，避免拖慢迴圈。"""
     now = time.monotonic()
+    _PROBE["last_call"] = now
     if _PROBE["box"] is None:
         try:
             box = _PROBE_REQUESTS.get_nowait()
         except queue.Empty:
             return
         prop = 'JavaClass("java.lang.System")'
+        _PROBE.update(stage="starting script", polls=0, last_raw="none")
         try:
             eps(_FRAME_PROBE_SCRIPT)
+            _PROBE["stage"] = "script loaded, sending request"
             eps(f'{prop}.clearProperty("farmbot.probe.report")')
             eps(f'{prop}.setProperty("farmbot.probe.req", "1")')
+            _PROBE["stage"] = "waiting for game ticks"
         except Exception as exc:
+            _PROBE["stage"] = "start failed"
             box["result"] = {"ok": False, "message": f"探測腳本啟動失敗：{type(exc).__name__}: {exc}"}
             box["event"].set()
             return
@@ -1268,8 +1278,10 @@ def _process_frame_probe() -> None:
     if now < _PROBE["next_poll"]:
         return
     _PROBE["next_poll"] = now + 1.0
+    _PROBE["polls"] += 1
     try:
         report = _read_java_property("farmbot.probe.report")
+        _PROBE["last_raw"] = "empty" if not report else f"{len(str(report))} chars"
     except Exception as exc:
         _probe_finish(False, f"讀取報告失敗：{type(exc).__name__}: {exc}")
         return
