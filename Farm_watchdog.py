@@ -230,6 +230,7 @@ def _perform_full_restart() -> bool:
         echo("§e" + str(result.get("message") or result.get("error") or "已送出 Farm 重啟"))
     except Exception as exc:
         echo(f"§cFarm.py 重啟失敗：{type(exc).__name__}: {exc}")
+    _uimirror_stop()
     time.sleep(2.0)                    # 讓 Farm 新 job 先起來、Discord 回覆先送出
     stop_embedded_discord_bot()
     return True
@@ -708,7 +709,7 @@ def _process_rejoin_requests() -> None:
 # ===== 遠端串流與操控（WebRTC P2P）=====
 # 畫面（影片）與鍵盤滑鼠（資料通道）都是電腦 ↔ 網頁直連，不經過 Firebase；
 # Firebase 只傳「連線握手」的幾 KB（走原本的 cmd/res），握手一律要簽名。
-# 需要套件：aiortc、mss、numpy → 在 Discord 執行 /install_remote 安裝。
+# 需要套件：aiortc、numpy → 在 Discord 執行 /install_remote 安裝（純 Minecraft 擷取，不需 mss）。
 import hashlib
 import hmac
 
@@ -721,6 +722,22 @@ LOOK_SENSITIVITY = 0.12                           # 滑鼠移動 1 像素 = 轉�
 INPUT_DEADMAN_SECONDS = 1.5                       # 網頁超過這麼久沒心跳，就放開所有按鍵
 
 _STREAM = {"loop": None, "pc": None, "channel": None, "track": None}
+_MC_STREAM = {"want": False, "fallback_req": False, "fallback_path": None}
+
+
+def _mc_stream_tick() -> None:
+    """當 Farm.py 沒回應時，由 Watchdog 主執行緒代為呼叫 m.screenshot() 作為備援。"""
+    if not _MC_STREAM["want"] or not _MC_STREAM["fallback_req"]:
+        return
+    _MC_STREAM["fallback_req"] = False
+    target = ROOT / "farmbot_stream_fallback.png"
+    try:
+        m.screenshot(str(target))
+        _MC_STREAM["fallback_path"] = target
+    except Exception:
+        _MC_STREAM["fallback_path"] = None
+
+
 _STREAM_USED_SIGS: dict[str, float] = {}
 _INPUT_QUEUE: "queue.Queue[dict]" = queue.Queue()
 _INPUT = {"enabled": False, "pressed": set(), "pulses": [], "last_seen": 0.0, "next_reassert": 0.0}
@@ -768,38 +785,104 @@ def _stream_ensure_loop():
 
 
 def _make_screen_track():
-    """螢幕擷取影片軌（持續在程式內擷取，才有辦法到 20fps）。套件要用到才載入。"""
+    """純 Minecraft 視訊軌：直接使用現有的 Farm.py screenshot 方法（不需 mss / 螢幕錄製權限，MacBook 也可用）。"""
     import asyncio
-    from concurrent.futures import ThreadPoolExecutor
+    import io
     from fractions import Fraction
 
     import av
-    import mss
     import numpy as np
     from aiortc import VideoStreamTrack
 
-    class ScreenTrack(VideoStreamTrack):
+    class MinecraftScreenshotTrack(VideoStreamTrack):
         kind = "video"
 
         def __init__(self) -> None:
             super().__init__()
-            self._pool = ThreadPoolExecutor(max_workers=1)    # mss 要在同一條執行緒使用
-            self._sct = None
-            self._monitor = None
             self._start = None
             self._ts = 0
             self._step = int(90000 / max(1, STREAM_FPS))
+            self._lock = threading.Lock()
+            self._latest_frame = None  # av.VideoFrame (yuv420p)
+            self._stopped = False
+            _MC_STREAM["want"] = True
+            threading.Thread(target=self._capture_loop, name="FarmBot-MCShot", daemon=True).start()
 
-        def _grab(self):
-            if self._sct is None:
-                self._sct = mss.mss()
-                self._monitor = self._sct.monitors[1]         # 主螢幕
-            shot = self._sct.grab(self._monitor)
-            array = np.frombuffer(shot.bgra, dtype=np.uint8).reshape(shot.height, shot.width, 4)
-            frame = av.VideoFrame.from_ndarray(array, format="bgra")
-            width = max(2, (min(STREAM_WIDTH, shot.width) // 2) * 2)
-            height = max(2, (int(shot.height * width / shot.width) // 2) * 2)
-            return frame.reformat(width=width, height=height, format="yuv420p")
+        @staticmethod
+        def _decode_png(raw: bytes):
+            try:
+                from PIL import Image
+                pil_img = Image.open(io.BytesIO(raw)).convert("RGBA")
+                w, h = pil_img.size
+                frame = av.VideoFrame.from_ndarray(np.asarray(pil_img), format="rgba")
+            except ImportError:
+                try:
+                    container = av.open(io.BytesIO(raw))
+                except Exception:
+                    container = av.open(io.BytesIO(raw), format="png_pipe")
+                frame = next(container.decode(video=0))
+                w, h = frame.width, frame.height
+            tw = max(2, (min(STREAM_WIDTH, w) // 2) * 2)
+            th = max(2, (int(h * tw / w) // 2) * 2)
+            return frame.reformat(width=tw, height=th, format="yuv420p")
+
+        def _grab_one_png(self) -> bytes | None:
+            res = request_farm("screenshot", timeout=3.0)
+            file_path = None
+            is_farm_tmp = False
+            if res.get("ok") and res.get("screenshot"):
+                file_path = Path(res["screenshot"])
+                is_farm_tmp = file_path.name.startswith("farmbot_")
+            else:
+                # Farm.py 未啟動時，請 Watchdog 主執行緒用 m.screenshot() 截一張
+                _MC_STREAM["fallback_path"] = None
+                _MC_STREAM["fallback_req"] = True
+                wait_end = time.monotonic() + 2.0
+                while not self._stopped and time.monotonic() < wait_end:
+                    if _MC_STREAM["fallback_path"] is not None:
+                        file_path = _MC_STREAM["fallback_path"]
+                        is_farm_tmp = True
+                        break
+                    time.sleep(0.05)
+            if file_path is None:
+                return None
+
+            deadline = time.monotonic() + 2.5
+            while not self._stopped and time.monotonic() < deadline:
+                try:
+                    if file_path.is_file() and file_path.stat().st_size > 0:
+                        break
+                except OSError:
+                    pass
+                time.sleep(0.05)
+
+            if not file_path.is_file():
+                return None
+            time.sleep(0.03)
+            try:
+                raw = file_path.read_bytes()
+            except OSError:
+                return None
+            finally:
+                if is_farm_tmp:
+                    try:
+                        file_path.unlink()
+                    except OSError:
+                        pass
+            return raw if raw else None
+
+        def _capture_loop(self) -> None:
+            while not self._stopped:
+                try:
+                    raw = self._grab_one_png()
+                    if raw:
+                        frame = self._decode_png(raw)
+                        with self._lock:
+                            self._latest_frame = frame
+                    else:
+                        time.sleep(0.2)
+                except Exception:
+                    time.sleep(0.2)
 
         async def recv(self):
             now = time.time()
@@ -811,21 +894,23 @@ def _make_screen_track():
                 due = self._start + self._ts / 90000.0
                 if due - now > 0:
                     await asyncio.sleep(due - now)
-                elif now - due > 1.0:                            # 落後太多：重設基準但時間戳不能倒退
+                elif now - due > 1.0:
                     self._start = now - self._ts / 90000.0
-            frame = await asyncio.get_running_loop().run_in_executor(self._pool, self._grab)
+            with self._lock:
+                frame = self._latest_frame
+            if frame is None:
+                blank = np.zeros((360, 640, 4), dtype=np.uint8)
+                frame = av.VideoFrame.from_ndarray(blank, format="rgba").reformat(width=640, height=360, format="yuv420p")
             frame.pts = self._ts
             frame.time_base = Fraction(1, 90000)
             return frame
 
         def stop(self) -> None:
+            self._stopped = True
+            _MC_STREAM["want"] = False
             super().stop()
-            try:
-                self._pool.shutdown(wait=False)
-            except Exception:
-                pass
 
-    return ScreenTrack()
+    return MinecraftScreenshotTrack()
 
 
 async def _stream_close_peer() -> None:
@@ -902,7 +987,7 @@ def _remote_stream_offer(args: dict) -> dict:
     _STREAM_USED_SIGS[sig] = now
 
     try:
-        import aiortc, av, mss, numpy      # noqa: F401  只是檢查套件在不在
+        import aiortc, av, numpy      # noqa: F401  只是檢查套件在不在
     except ImportError as exc:
         return {"ok": False, "message": f"電腦缺少套件 {exc.name}，請在 Discord 執行 /install_remote"}
     try:
@@ -929,7 +1014,7 @@ def _remote_stream_close(_args: dict) -> dict:
 def _install_stream_packages() -> dict:
     import subprocess
     import sys
-    cmd = [sys.executable, "-m", "pip", "install", "aiortc", "mss", "numpy"]
+    cmd = [sys.executable, "-m", "pip", "install", "aiortc", "numpy"]
     flags = 0x08000000 if sys.platform.startswith("win") else 0
 
     def _run(extra: list) -> "subprocess.CompletedProcess":
@@ -980,7 +1065,7 @@ def _process_stream_input() -> None:
     try:
         import minescript as ms
     except Exception:
-        return
+        ms = None
     dx = dy = 0.0
     while True:
         try:
@@ -988,6 +1073,11 @@ def _process_stream_input() -> None:
         except queue.Empty:
             break
         kind = event.get("t")
+        if isinstance(kind, str) and kind.startswith("ui_"):
+            _uimirror_handle_message(event)
+            continue
+        if ms is None:
+            continue
         if kind == "release_all":
             _input_release_all(ms)
             if event.get("off"):
@@ -1037,28 +1127,667 @@ def _process_stream_input() -> None:
                 except Exception as exc:
                     echo(f"§c遠端聊天送出失敗：{type(exc).__name__}: {exc}")
 
-    if (dx or dy) and _INPUT["enabled"]:
+    if ms is not None:
+        if (dx or dy) and _INPUT["enabled"]:
+            try:
+                yaw, pitch = ms.player_orientation()
+                ms.player_set_orientation(yaw + dx * LOOK_SENSITIVITY, max(-90.0, min(90.0, pitch + dy * LOOK_SENSITIVITY)))
+            except Exception as exc:
+                echo(f"§c遠端轉視角失敗：{type(exc).__name__}: {exc}")
+
+        for due, key in [p for p in _INPUT["pulses"] if p[0] <= now]:
+            _input_press(ms, key, False)
+            _INPUT["pulses"].remove((due, key))
+
+        if _INPUT["pressed"]:
+            if now - _INPUT["last_seen"] > INPUT_DEADMAN_SECONDS:
+                _input_release_all(ms, "網頁沒有回應")
+            elif now >= _INPUT["next_reassert"]:
+                _INPUT["next_reassert"] = now + 0.25            # 進出選單時遊戲會清掉按鍵狀態，定期補按
+                for key in list(_INPUT["pressed"]):
+                    if key not in _PULSE_KEYS:
+                        try:
+                            ms.press_key_bind(key, True)
+                        except Exception:
+                            pass
+
+
+
+# ===== UI 遠端移動（整合自 uimirror.py，透過 WebRTC DataChannel 同步）=====
+UIMIRROR_OFFSETS_FILE = ROOT / "uimirror_offsets.json"
+UIMIRROR_STATE_FILE = ROOT / "uimirror_state.json"
+UIMIRROR_CMD_FILE = ROOT / "uimirror_cmd.txt"
+
+_UIMIRROR_HUD_ELEMENTS = [
+    "HOTBAR",
+    "HELD_ITEM_TOOLTIP",
+    "HEALTH_BAR",
+    "ARMOR_BAR",
+    "FOOD_BAR",
+    "AIR_BAR",
+    "MOUNT_HEALTH",
+    "INFO_BAR",
+    "EXPERIENCE_LEVEL",
+    "CROSSHAIR",
+    "SCOREBOARD",
+    "STATUS_EFFECTS",
+    "BOSS_BAR",
+]
+
+_UIMIRROR_PYJINN = r"""
+#UIMIRROR
+mc = JavaClass("net.minecraft.client.Minecraft").getInstance()
+ScreenCls = JavaClass("net.minecraft.client.gui.screens.Screen")
+AbstractWidget = JavaClass("net.minecraft.client.gui.components.AbstractWidget")
+Files = JavaClass("java.nio.file.Files")
+File = JavaClass("java.io.File")
+Thread = JavaClass("java.lang.Thread")
+System = JavaClass("java.lang.System")
+FileWriter = JavaClass("java.io.FileWriter")
+LocalTime = JavaClass("java.time.LocalTime")
+BASE = "__BASE__"
+LOG_PATH = BASE + "uimirror_log.txt"
+STATE_PATH = BASE + "uimirror_state.json"
+CMD_PATH = BASE + "uimirror_cmd.txt"
+def wlog(msg):
+    try:
+        w = FileWriter(LOG_PATH, True)
+        w.write(LocalTime.now().toString() + " " + msg + System.lineSeparator())
+        w.close()
+    except:
+        pass
+MY_GEN = str(System.nanoTime())
+System.setProperty("uimirror.gen", MY_GEN)
+NAMES = []
+__ENTRIES__
+S = {"holder": None, "field": None, "n": 0, "last": "", "orig": {}, "moved": {}, "offs": {}, "hud": {}, "regd": [], "pushed": {}, "running": False, "errs": 0, "style": "", "restoring": False, "hb": "", "hb_same": 0}
+def alive():
+    return System.getProperty("uimirror.gen") == MY_GEN
+SCREEN_TYPE = "net.minecraft.client.gui.screens.Screen"
+def scan_holder(obj):
+    cls = obj.getClass()
+    guard = 0
+    while cls is not None and guard < 8:
+        guard = guard + 1
         try:
-            yaw, pitch = ms.player_orientation()
-            ms.player_set_orientation(yaw + dx * LOOK_SENSITIVITY, max(-90.0, min(90.0, pitch + dy * LOOK_SENSITIVITY)))
+            fields = cls.getDeclaredFields()
+        except:
+            break
+        for f in fields:
+            try:
+                f.setAccessible(True)
+                tn = str(f.getType().getName())
+                hit = tn == SCREEN_TYPE
+                if not hit:
+                    v = f.get(obj)
+                    hit = v is not None and isinstance(v, ScreenCls)
+                if hit:
+                    S["holder"] = obj
+                    S["field"] = f
+                    wlog("screen field found: " + str(cls.getName()) + "." + str(f.getName()))
+                    return True
+            except:
+                pass
+        cls = cls.getSuperclass()
+    return False
+def find_screen():
+    if S["field"] is None:
+        found = scan_holder(mc)
+        if not found:
+            try:
+                g = mc.gui
+                if g is not None:
+                    found = scan_holder(g)
+            except:
+                pass
+        if not found:
+            for f in mc.getClass().getDeclaredFields():
+                try:
+                    f.setAccessible(True)
+                    v = f.get(mc)
+                    if v is None:
+                        continue
+                    if "net.minecraft" in str(v.getClass().getName()):
+                        if scan_holder(v):
+                            found = True
+                            break
+                except:
+                    pass
+        if not found:
+            return None
+    return S["field"].get(S["holder"])
+def esc(s):
+    s = str(s)
+    s = s.replace(chr(92), chr(92) + chr(92))
+    s = s.replace(chr(34), chr(92) + chr(34))
+    s = s.replace(chr(10), " ")
+    s = s.replace(chr(13), " ")
+    s = s.replace(chr(9), " ")
+    return s
+def jk(k):
+    return chr(34) + k + chr(34) + ":"
+def js(v):
+    return chr(34) + esc(v) + chr(34)
+def tf(v):
+    if v:
+        return "true"
+    return "false"
+def read_cmds():
+    try:
+        f = File(CMD_PATH)
+        if not f.exists():
+            return
+        lines = Files.readAllLines(f.toPath())
+    except:
+        return
+    offs = {}
+    hud = {}
+    for line in lines:
+        try:
+            parts = str(line).split(chr(9))
+            if len(parts) >= 4:
+                dx = int(float(parts[2]))
+                dy = int(float(parts[3]))
+                if parts[0] == "W":
+                    offs[parts[1]] = [dx, dy]
+                elif parts[0] == "H":
+                    hud[parts[1]] = [dx, dy]
+        except:
+            pass
+    S["offs"] = offs
+    S["hud"] = hud
+def add_widget(w, depth, top, counts, out):
+    cls = "?"
+    try:
+        cls = str(w.getClass().getSimpleName())
+    except:
+        pass
+    x = 0
+    y = 0
+    wd = 0
+    ht = 0
+    try:
+        x = int(str(w.getX()))
+        y = int(str(w.getY()))
+        wd = int(str(w.getWidth()))
+        ht = int(str(w.getHeight()))
+    except:
+        pass
+    text = ""
+    tk = ""
+    try:
+        msg = w.getMessage()
+        text = str(msg.getString())
+        try:
+            tk = str(msg.getContents().getKey())
+        except:
+            tk = ""
+    except:
+        pass
+    act = True
+    vis = True
+    try:
+        act = str(w.active).lower() == "true"
+        vis = str(w.visible).lower() == "true"
+    except:
+        pass
+    base = cls + "|" + text
+    if tk != "":
+        base = cls + "|" + tk
+    n = 0
+    if base in counts:
+        n = counts[base]
+    counts[base] = n + 1
+    key = base + "#" + str(n)
+    hid = 0
+    try:
+        hid = int(str(System.identityHashCode(w)))
+    except:
+        pass
+    movable = False
+    try:
+        movable = top and isinstance(w, AbstractWidget)
+    except:
+        movable = False
+    dx = 0
+    dy = 0
+    if movable:
+        if hid not in S["orig"]:
+            S["orig"][hid] = [x, y]
+        o = S["orig"][hid]
+        x = o[0]
+        y = o[1]
+        if key in S["offs"]:
+            dx = S["offs"][key][0]
+            dy = S["offs"][key][1]
+        was = False
+        if hid in S["moved"]:
+            was = S["moved"][hid]
+        if dx != 0 or dy != 0 or was:
+            try:
+                w.setX(x + dx)
+                w.setY(y + dy)
+                S["moved"][hid] = dx != 0 or dy != 0
+            except:
+                if S["errs"] < 3:
+                    S["errs"] = S["errs"] + 1
+                    wlog("setX/setY RAISED on " + cls)
+    item = "{" + jk("id") + str(hid) + "," + jk("key") + js(key) + "," + jk("cls") + js(cls) + "," + jk("text") + js(text) + "," + jk("tk") + js(tk)
+    item = item + "," + jk("x") + str(x) + "," + jk("y") + str(y) + "," + jk("w") + str(wd) + "," + jk("h") + str(ht)
+    item = item + "," + jk("active") + tf(act) + "," + jk("vis") + tf(vis) + "," + jk("movable") + tf(movable)
+    item = item + "," + jk("depth") + str(depth) + "," + jk("dx") + str(dx) + "," + jk("dy") + str(dy) + "}"
+    out.append(item)
+    if depth < 1:
+        try:
+            kids = w.children()
+            c = 0
+            for k in kids:
+                add_widget(k, depth + 1, False, counts, out)
+                c = c + 1
+                if c >= 60:
+                    break
+        except:
+            pass
+def gui_num(name):
+    try:
+        win = mc.getWindow()
+        if name == "gw":
+            return str(win.getGuiScaledWidth())
+        if name == "gh":
+            return str(win.getGuiScaledHeight())
+        if name == "scale":
+            return str(win.getGuiScale())
+        if name == "ww":
+            return str(win.getWidth())
+        if name == "wh":
+            return str(win.getHeight())
+    except:
+        pass
+    return "0"
+def poll():
+    if not alive() and not S["restoring"]:
+        return
+    S["n"] = S["n"] + 1
+    if S["n"] % 3 == 0 and not S["restoring"]:
+        read_cmds()
+    scr = None
+    try:
+        scr = find_screen()
+    except:
+        pass
+    name = ""
+    title = ""
+    out = []
+    if scr is not None:
+        name = str(scr.getClass().getName())
+        if name != S["last"]:
+            S["last"] = name
+            S["orig"] = {}
+            S["moved"] = {}
+            wlog("screen: " + name)
+        try:
+            title = str(scr.getTitle().getString())
+        except:
+            pass
+        counts = {}
+        try:
+            for child in scr.children():
+                add_widget(child, 0, True, counts, out)
+        except:
+            if S["errs"] < 6:
+                S["errs"] = S["errs"] + 1
+                wlog("children walk RAISED")
+    elif S["last"] != "":
+        S["last"] = ""
+        S["orig"] = {}
+        S["moved"] = {}
+    huds = []
+    i = 0
+    while i < len(S["regd"]):
+        nm = S["regd"][i]
+        hx = 0
+        hy = 0
+        if nm in S["hud"]:
+            hx = S["hud"][nm][0]
+            hy = S["hud"][nm][1]
+        huds.append("{" + jk("name") + js(nm) + "," + jk("dx") + str(hx) + "," + jk("dy") + str(hy) + "}")
+        i = i + 1
+    text = "{" + jk("t") + str(S["n"]) + "," + jk("screen") + js(name) + "," + jk("title") + js(title)
+    text = text + "," + jk("gw") + gui_num("gw") + "," + jk("gh") + gui_num("gh") + "," + jk("scale") + gui_num("scale")
+    text = text + "," + jk("ww") + gui_num("ww") + "," + jk("wh") + gui_num("wh")
+    text = text + "," + jk("widgets") + "[" + ",".join(out) + "]," + jk("hud") + "[" + ",".join(huds) + "]}"
+    try:
+        w = FileWriter(STATE_PATH, False)
+        w.write(text)
+        w.close()
+    except:
+        if S["errs"] < 6:
+            S["errs"] = S["errs"] + 1
+            wlog("writing state file FAILED")
+HudElementRegistry = JavaClass("net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry")
+VanillaHudElements = JavaClass("net.fabricmc.fabric.api.client.rendering.v1.hud.VanillaHudElements")
+HudElement = JavaClass("net.fabricmc.fabric.api.client.rendering.v1.hud.HudElement")
+def get_el(name):
+    if name == "HOTBAR":
+        return VanillaHudElements.HOTBAR
+    if name == "HELD_ITEM_TOOLTIP":
+        return VanillaHudElements.HELD_ITEM_TOOLTIP
+    if name == "HEALTH_BAR":
+        return VanillaHudElements.HEALTH_BAR
+    if name == "ARMOR_BAR":
+        return VanillaHudElements.ARMOR_BAR
+    if name == "FOOD_BAR":
+        return VanillaHudElements.FOOD_BAR
+    if name == "AIR_BAR":
+        return VanillaHudElements.AIR_BAR
+    if name == "MOUNT_HEALTH":
+        return VanillaHudElements.MOUNT_HEALTH
+    if name == "INFO_BAR":
+        return VanillaHudElements.INFO_BAR
+    if name == "EXPERIENCE_LEVEL":
+        return VanillaHudElements.EXPERIENCE_LEVEL
+    if name == "CROSSHAIR":
+        return VanillaHudElements.CROSSHAIR
+    if name == "SCOREBOARD":
+        return VanillaHudElements.SCOREBOARD
+    if name == "STATUS_EFFECTS":
+        return VanillaHudElements.STATUS_EFFECTS
+    if name == "BOSS_BAR":
+        return VanillaHudElements.BOSS_BAR
+    return None
+def make_id(path):
+    try:
+        IdCls = JavaClass("net.minecraft.resources.Identifier")
+        return IdCls.fromNamespaceAndPath("uimirror", path)
+    except:
+        pass
+    IdCls2 = JavaClass("net.minecraft.resources.ResourceLocation")
+    return IdCls2.fromNamespaceAndPath("uimirror", path)
+def make_push(name):
+    def push(graphics, tracker):
+        if not alive():
+            return
+        if name not in S["hud"]:
+            return
+        off = S["hud"][name]
+        if off[0] == 0 and off[1] == 0:
+            return
+        try:
+            pose = graphics.pose()
+            style = ""
+            try:
+                pose.pushMatrix()
+                style = "matrix"
+            except:
+                pass
+            if style == "":
+                pose.pushPose()
+                style = "pose"
+            S["style"] = style
+            S["pushed"][name] = True
+            fx = off[0] * 1.0
+            fy = off[1] * 1.0
+            if style == "matrix":
+                pose.translate(fx, fy)
+            else:
+                pose.translate(fx, fy, 0.0)
+        except:
+            if S["errs"] < 6:
+                S["errs"] = S["errs"] + 1
+                wlog("hud push RAISED for " + name)
+    return push
+def make_pop(name):
+    def pop(graphics, tracker):
+        if name not in S["pushed"]:
+            return
+        if not S["pushed"][name]:
+            return
+        S["pushed"][name] = False
+        try:
+            pose = graphics.pose()
+            if S["style"] == "matrix":
+                pose.popMatrix()
+            else:
+                pose.popPose()
+        except:
+            if S["errs"] < 6:
+                S["errs"] = S["errs"] + 1
+                wlog("hud pop RAISED for " + name)
+    return pop
+def reg(name):
+    try:
+        el = get_el(name)
+    except:
+        wlog("HUD element unavailable: " + name)
+        return
+    if el is None:
+        return
+    try:
+        id_before = make_id("push_" + name.lower() + "_" + str(MY_GEN))
+        id_after = make_id("pop_" + name.lower() + "_" + str(MY_GEN))
+        HudElementRegistry.attachElementBefore(el, id_before, HudElement(ManagedCallback(make_push(name))))
+        HudElementRegistry.attachElementAfter(el, id_after, HudElement(ManagedCallback(make_pop(name))))
+        S["regd"].append(name)
+        wlog("HUD registered: " + name)
+    except:
+        wlog("HUD registering FAILED: " + name)
+def hb_dead():
+    cur = System.getProperty("uimirror.hb")
+    if cur is None:
+        return False
+    if str(cur) == S["hb"]:
+        S["hb_same"] = S["hb_same"] + 1
+    else:
+        S["hb"] = str(cur)
+        S["hb_same"] = 0
+    return S["hb_same"] >= 6
+def loop():
+    wlog("loop started")
+    S["running"] = True
+    fails = 0
+    ticks = 0
+    while alive():
+        try:
+            Thread.sleep(100)
+            ticks = ticks + 1
+            if ticks % 10 == 0 and hb_dead():
+                wlog("python job heartbeat lost, stopping")
+                System.setProperty("uimirror.gen", "stopped")
+                break
+            mc.execute(ManagedCallback(poll))
+            fails = 0
+        except:
+            fails = fails + 1
+            if fails <= 5:
+                wlog("loop iteration RAISED (" + str(fails) + ")")
+            if fails > 300:
+                break
+            try:
+                Thread.sleep(200)
+            except:
+                pass
+    try:
+        S["restoring"] = True
+        S["offs"] = {}
+        S["hud"] = {}
+        mc.execute(ManagedCallback(poll))
+        Thread.sleep(300)
+    except:
+        pass
+    S["running"] = False
+    wlog("loop ended, positions restored")
+def start_loop():
+    try:
+        Thread(ManagedCallback(loop)).start()
+        wlog("thread started")
+    except:
+        wlog("thread FAILED to start")
+def on_world(event):
+    if not alive():
+        return
+    if not S["running"]:
+        wlog("loop was not running, restarting it")
+        start_loop()
+add_event_listener("world", on_world)
+wlog("=== script started, base=" + BASE)
+i = 0
+while i < len(NAMES):
+    reg(NAMES[i])
+    i = i + 1
+start_loop()
+"""
+
+_UIMIRROR_HB_FMT = 'JavaClass("java.lang.System").setProperty("uimirror.hb", "%d")'
+_UIMIRROR_STOP_SCRIPT = 'JavaClass("java.lang.System").setProperty("uimirror.gen", "stopped")'
+_UIMIRROR_LOCK = threading.Lock()
+_UIMIRROR = {
+    "active": False,
+    "beat": 0,
+    "next_hb": 0.0,
+    "next_push": 0.0,
+    "last_t": None,
+    "offsets": {"widgets": {}, "hud": {}},
+}
+
+
+def _uimirror_clean_offsets(data) -> dict:
+    out = {"widgets": {}, "hud": {}}
+    if not isinstance(data, dict):
+        return out
+    for section in ("widgets", "hud"):
+        for k, v in (data.get(section) or {}).items():
+            try:
+                out[section][str(k)] = [int(v[0]), int(v[1])]
+            except (TypeError, ValueError, IndexError):
+                pass
+    return out
+
+
+def _uimirror_load_offsets() -> None:
+    if UIMIRROR_OFFSETS_FILE.is_file():
+        try:
+            loaded = json.loads(UIMIRROR_OFFSETS_FILE.read_text(encoding="utf-8"))
+            with _UIMIRROR_LOCK:
+                _UIMIRROR["offsets"] = _uimirror_clean_offsets(loaded)
+        except (OSError, ValueError):
+            pass
+
+
+def _uimirror_write_cmd() -> None:
+    with _UIMIRROR_LOCK:
+        offsets = {
+            "widgets": dict(_UIMIRROR["offsets"]["widgets"]),
+            "hud": dict(_UIMIRROR["offsets"]["hud"]),
+        }
+    lines = []
+    for key, off in offsets.get("widgets", {}).items():
+        lines.append("W\t%s\t%d\t%d" % (key.replace("\t", " ").replace("\n", " "), off[0], off[1]))
+    for name, off in offsets.get("hud", {}).items():
+        lines.append("H\t%s\t%d\t%d" % (name.replace("\t", " ").replace("\n", " "), off[0], off[1]))
+    tmp = UIMIRROR_CMD_FILE.with_suffix(".txt.tmp")
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(lines) + ("\n" if lines else ""))
+    os.replace(tmp, UIMIRROR_CMD_FILE)
+    _write_json_atomic(UIMIRROR_OFFSETS_FILE, offsets)
+
+
+def _uimirror_read_state() -> dict | None:
+    for _ in range(3):
+        try:
+            raw = UIMIRROR_STATE_FILE.read_bytes()
+            data = json.loads(raw.decode("utf-8"))
+            if isinstance(data, dict):
+                return data
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def _uimirror_start() -> dict:
+    """只能在 Watchdog 主迴圈呼叫。"""
+    posix = ROOT.as_posix()
+    if '"' in posix or "\\" in posix:
+        return {"ok": False, "message": "資料夾路徑含有不支援的字元"}
+    _uimirror_load_offsets()
+    _uimirror_write_cmd()
+    if not _UIMIRROR["active"]:
+        try:
+            _UIMIRROR["beat"] += 1
+            eps(_UIMIRROR_HB_FMT % _UIMIRROR["beat"])
+            code = _UIMIRROR_PYJINN.replace("__BASE__", posix + "/").replace(
+                "__ENTRIES__", "\n".join(f'NAMES.append("{n}")' for n in _UIMIRROR_HUD_ELEMENTS)
+            )
+            eps(code)
+            _UIMIRROR["active"] = True
+            _UIMIRROR["next_hb"] = time.monotonic() + 1.0
+            _UIMIRROR["next_push"] = 0.0
+            _UIMIRROR["last_t"] = None
+            echo("§a[UI Mirror] 已透過遠端串流啟動")
         except Exception as exc:
-            echo(f"§c遠端轉視角失敗：{type(exc).__name__}: {exc}")
+            return {"ok": False, "message": f"UI Mirror 啟動失敗：{type(exc).__name__}: {exc}"}
+    with _UIMIRROR_LOCK:
+        offsets = _UIMIRROR["offsets"]
+    return {"ok": True, "active": True, "offsets": offsets}
 
-    for due, key in [p for p in _INPUT["pulses"] if p[0] <= now]:
-        _input_press(ms, key, False)
-        _INPUT["pulses"].remove((due, key))
 
-    if _INPUT["pressed"]:
-        if now - _INPUT["last_seen"] > INPUT_DEADMAN_SECONDS:
-            _input_release_all(ms, "網頁沒有回應")
-        elif now >= _INPUT["next_reassert"]:
-            _INPUT["next_reassert"] = now + 0.25            # 進出選單時遊戲會清掉按鍵狀態，定期補按
-            for key in list(_INPUT["pressed"]):
-                if key not in _PULSE_KEYS:
-                    try:
-                        ms.press_key_bind(key, True)
-                    except Exception:
-                        pass
+def _uimirror_stop() -> None:
+    """只能在 Watchdog 主迴圈呼叫。"""
+    if _UIMIRROR["active"]:
+        _UIMIRROR["active"] = False
+        _UIMIRROR["last_t"] = None
+        try:
+            eps(_UIMIRROR_STOP_SCRIPT)
+            echo("§e[UI Mirror] 已停止並還原位置")
+        except Exception:
+            pass
+
+
+def _uimirror_tick() -> None:
+    """每圈 Watchdog 主迴圈呼叫一次：維持心跳並透過 WebRTC DataChannel 推送 UI 狀態。"""
+    if not _UIMIRROR["active"]:
+        return
+    now = time.monotonic()
+    if now >= _UIMIRROR["next_hb"]:
+        _UIMIRROR["next_hb"] = now + 1.0
+        _UIMIRROR["beat"] += 1
+        try:
+            eps(_UIMIRROR_HB_FMT % _UIMIRROR["beat"])
+        except Exception:
+            pass
+    if _STREAM.get("channel") is not None and now >= _UIMIRROR["next_push"]:
+        _UIMIRROR["next_push"] = now + 0.15
+        state = _uimirror_read_state()
+        if state is not None and state.get("t") != _UIMIRROR["last_t"]:
+            _UIMIRROR["last_t"] = state.get("t")
+            with _UIMIRROR_LOCK:
+                offsets = _UIMIRROR["offsets"]
+            _stream_send({"t": "ui_state", "active": True, "state": state, "offsets": offsets})
+
+
+def _uimirror_handle_message(event: dict) -> None:
+    """在 Watchdog 主迴圈處理來自網頁 DataChannel 的 ui_* 訊息。"""
+    kind = event.get("t")
+    if kind == "ui_start":
+        res = _uimirror_start()
+        _stream_send({"t": "ui_status", **res})
+        state = _uimirror_read_state()
+        if state is not None:
+            _stream_send({"t": "ui_state", "active": _UIMIRROR["active"], "state": state, "offsets": res.get("offsets")})
+    elif kind == "ui_stop":
+        _uimirror_stop()
+        _stream_send({"t": "ui_status", "ok": True, "active": False})
+    elif kind == "ui_offsets":
+        cleaned = _uimirror_clean_offsets(event.get("offsets"))
+        with _UIMIRROR_LOCK:
+            _UIMIRROR["offsets"] = cleaned
+        _uimirror_write_cmd()
+    elif kind == "ui_get":
+        with _UIMIRROR_LOCK:
+            offsets = _UIMIRROR["offsets"]
+        state = _uimirror_read_state()
+        _stream_send({"t": "ui_status", "ok": True, "active": _UIMIRROR["active"], "offsets": offsets})
+        if state is not None:
+            _stream_send({"t": "ui_state", "active": _UIMIRROR["active"], "state": state, "offsets": offsets})
 
 
 # ===== 影格探測（研究「直接在遊戲程序內讀取畫面」可不可行、能多快）=====
@@ -1086,6 +1815,10 @@ first_done = {}
 def L(s):
     global lines
     lines = lines + str(s) + "\n"
+    System.setProperty("farmbot.probe.lines", lines)
+
+def status(s):
+    System.setProperty("farmbot.probe.status", str(s))
 
 def cut(s, n):
     s = str(s).split("\n")[0]
@@ -1093,21 +1826,31 @@ def cut(s, n):
         return s[:n]
     return s
 
-def find_rt():
-    owners = [("Minecraft", mc)]
+found_rt = None
+
+def scan_owner(label, obj):
+    global found_rt
+    if found_rt is not None:
+        return
     try:
-        owners.append(("GameRenderer", mc.gameRenderer))
-    except Exception as e:
-        L("mc.gameRenderer not readable: " + cut(e, 100))
-    for pair in owners:
-        try:
-            for meth in pair[1].getClass().getMethods():
+        methods = obj.getClass().getMethods()
+        for meth in methods:
+            if found_rt is None:
                 if meth.getParameterCount() == 0 and str(meth.getReturnType().getSimpleName()) == "RenderTarget":
-                    L("RenderTarget accessor: " + pair[0] + "." + str(meth.getName()) + "()")
-                    return meth.invoke(pair[1])
+                    found_rt = meth.invoke(obj)
+                    L("RenderTarget accessor: " + label + "." + str(meth.getName()) + "()")
+    except Exception as e:
+        L("scan " + label + " failed: " + cut(e, 100))
+
+def find_rt():
+    scan_owner("Minecraft", mc)
+    if found_rt is None:
+        try:
+            gr = mc.gameRenderer
+            scan_owner("GameRenderer", gr)
         except Exception as e:
-            L("scan " + pair[0] + " failed: " + cut(e, 100))
-    return None
+            L("mc.gameRenderer not readable: " + cut(e, 100))
+    return found_rt
 
 def describe_image(img):
     L("image: " + str(img.getClass().getName()) + " " + str(img.getWidth()) + "x" + str(img.getHeight()))
@@ -1169,7 +1912,7 @@ def summary(p, label):
         avg = s["lat"] / s["got"]
     return label + ": requested=" + str(s["req"]) + " delivered=" + str(s["got"]) + " avg_latency=" + str(avg) + "ms"
 
-def on_tick(*args):
+def tick_body():
     global ticks, started, finished, rt, phase, inflight
     if finished:
         return
@@ -1182,13 +1925,19 @@ def on_tick(*args):
         started = True
         stats[1] = {"req": 0, "got": 0, "lat": 0.0}
         stats[2] = {"req": 0, "got": 0, "lat": 0.0}
-        rt = find_rt()
+        try:
+            rt = find_rt()
+        except Exception as e:
+            L("find_rt error: " + cut(e, 150))
+            rt = None
         if rt is None:
             L("FAILED: no RenderTarget found")
             finished = True
             System.setProperty("farmbot.probe.report", lines)
             return
     ticks += 1
+    if ticks % 10 == 1:
+        status("ticks=" + str(ticks) + " phase=" + str(phase) + " inflight=" + str(inflight))
     try:
         if ticks <= 80:
             phase = 1
@@ -1210,6 +1959,16 @@ def on_tick(*args):
         finished = True
         System.setProperty("farmbot.probe.report", lines)
 
+def on_tick(*args):
+    global finished
+    try:
+        tick_body()
+    except Exception as e:
+        finished = True
+        L("tick_body error: " + cut(e, 200))
+        System.setProperty("farmbot.probe.report", lines)
+
+status("script loaded, waiting for first tick")
 add_event_listener("tick", on_tick)
 """
 
@@ -1224,6 +1983,8 @@ def _read_java_property(name: str):
         return None
     return text
 
+
+WATCHDOG_BUILD = "2026-11-28-e"
 
 _PROBE_REQUESTS: "queue.Queue[dict]" = queue.Queue()
 _PROBE = {"box": None, "started": 0.0, "next_poll": 0.0, "stage": "idle", "last_call": 0.0, "polls": 0, "last_raw": "none"}
@@ -1287,8 +2048,13 @@ def _process_frame_probe() -> None:
         return
     if report:
         _probe_finish(True, str(report))
-    elif now - _PROBE["started"] > 45.0:
-        _probe_finish(False, "探測逾時：遊戲 tick 沒有跑完（可能在暫停畫面或遊戲卡住）")
+    elif now - _PROBE["started"] > 60.0:
+        try:
+            st = _read_java_property("farmbot.probe.status")
+            ln = _read_java_property("farmbot.probe.lines")
+        except Exception as exc:
+            st, ln = f"讀取失敗 {exc}", None
+        _probe_finish(False, f"探測逾時：腳本最後狀態={st}｜已產生訊息={ln or '無'}")
 
 
 def run_watchdog() -> bool:
@@ -1330,6 +2096,11 @@ def run_watchdog() -> bool:
                 _process_stream_input()
             except Exception as exc:
                 echo(f"§c遠端操控處理失敗：{type(exc).__name__}: {exc}")
+            try:
+                _uimirror_tick()
+            except Exception as exc:
+                echo(f"§cUI Mirror 處理失敗：{type(exc).__name__}: {exc}")
+            _mc_stream_tick()
             if _FULL_RESTART_REQUEST.is_set():
                 return _perform_full_restart()      # True → main() 會重新啟動 Watchdog 自己
             try:
@@ -1460,6 +2231,7 @@ def stop_requested(since_wall: float) -> bool:
 def shutdown_everything(reason: str) -> None:
     """F9：關閉 watchdog 並一併關閉 Discord bot。"""
     echo(f"§c{reason}：Farm watchdog 與 Discord bot 即將關閉")
+    _uimirror_stop()
     stop_embedded_discord_bot()
 
 
@@ -1863,7 +2635,7 @@ async def rejoin_command(interaction: discord.Interaction, address: str | None =
     await interaction.followup.send(prefix + str(result.get("message") or ""), ephemeral=True)
 
 
-@bot.tree.command(name="install_remote", description="在電腦上安裝遠端串流需要的套件（aiortc、mss、numpy）")
+@bot.tree.command(name="install_remote", description="在電腦上安裝遠端串流需要的套件（aiortc、numpy）")
 async def install_remote_command(interaction: discord.Interaction) -> None:
     if not await is_authorized(interaction):
         return
@@ -1879,7 +2651,7 @@ async def frame_probe_command(interaction: discord.Interaction) -> None:
         return
     await interaction.response.defer(ephemeral=True, thinking=True)
     result = await asyncio.to_thread(request_frame_probe)
-    text = ("✅ 探測報告\n" if result.get("ok") else "❌ 探測失敗\n") + str(result.get("message") or "")
+    text = ("✅ 探測報告" if result.get("ok") else "❌ 探測失敗") + f"（Watchdog 版本 {WATCHDOG_BUILD}）\n" + str(result.get("message") or "")
     if len(text) > 1900:
         text = text[:1897] + "..."
     await interaction.followup.send(text, ephemeral=True)
